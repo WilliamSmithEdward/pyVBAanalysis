@@ -14,7 +14,9 @@ dist/
 .venv/
 venv/
 env/
-.python-version
+# A local pyenv choice. .github/requirements/.python-version is committed:
+# it names the Python Dependabot resolves the tool locks with.
+/.python-version
 
 # Test / type / lint caches
 .pytest_cache/
