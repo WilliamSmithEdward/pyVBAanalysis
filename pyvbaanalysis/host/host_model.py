@@ -51,6 +51,9 @@ class HostConstant(TypedDict, total=False):
     type: str
     value: str | int
     source: str
+    # The type library hides this constant (XLIDE issue #1736): it compiles, so it
+    # is resolved, and completion never proposes it.
+    hidden: bool
 
 
 class HostEnum(TypedDict, total=False):

@@ -15,7 +15,7 @@ from oracle_support import _DEFAULT_DOCUMENT_MODULES, _RAW_CASES, oracle_module_
 from pyvbaanalysis import analyze_module, analyze_module_options_for
 from pyvbaanalysis.conditional import ConditionalCompilationEnvironment
 from pyvbaanalysis.diagnostics.model import DiagnosticSeverity
-from pyvbaanalysis.host.host_model import get_host_global_members
+from pyvbaanalysis.host.host_model import get_host_global_members, resolve_host_constant
 from pyvbaanalysis.host.host_registry import host_object_model_for_tokens
 from pyvbaanalysis.symbols import ProjectIndex
 
@@ -139,3 +139,77 @@ def test_access_names_its_application_members_bare(name: str) -> None:
     lines = ("Sub Main()", "    Dim v As Variant", f"    v = {name}", "End Sub")
     found = [d.code for d in _diagnostics(_standard(*lines), "access") if d.code == "undeclared-variable"]
     assert found == []
+
+
+# 3de8cb45: every constant a host's type library declares is a name
+# (accessModuleConstants1736.test.ts).
+
+
+def test_access_module_constant_in_the_reported_handler() -> None:
+    source = "\r\n".join(
+        [
+            "Option Explicit",
+            "Private Sub Email_NotInList(NewData As String, Response As Integer)",
+            "    Response = acDataErrContinue",
+            "End Sub",
+            "",
+        ]
+    )
+    assert _error_codes([{"name": "XlideOracleModule", "type": "standard", "source": source}], "access") == []
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("acDataErrContinue", 0), ("acDataErrDisplay", 1), ("acDataErrAdded", 2), ("acDeleteOK", 0),
+        ("acDeleteCancel", 1), ("acLBInitialize", 0), ("acObjStateOpen", 1), ("acOLEVerbOpen", -2),
+        ("acFormatRTF", "Rich Text Format (*.rtf)"), ("A_FORM", 2), ("DATA_ERRCONTINUE", 0),
+        ("SYSCMD_ACCESSVER", 7), ("V_STRING", 8),
+    ],
+)  # fmt: skip
+def test_access_module_constant_values(name: str, value: object) -> None:
+    model = host_object_model_for_tokens(["access"])
+    found = resolve_host_constant(name, model)
+    assert found is not None and found.get("value") == value
+    lowered = resolve_host_constant(name.lower(), model)
+    assert lowered is not None and lowered["name"] == name
+
+
+def test_hidden_and_newer_constants_are_known() -> None:
+    access = host_object_model_for_tokens(["access"])
+    hidden = resolve_host_constant("acDataAccessPage", access)
+    assert hidden is not None and (hidden.get("type"), hidden.get("value"), hidden.get("hidden")) == (
+        "AcObjectType",
+        6,
+        True,
+    )
+    pp = resolve_host_constant("ppSaveAsHTML", host_object_model_for_tokens(["powerpoint"]))
+    assert pp is not None and (pp.get("value"), pp.get("hidden")) == (12, True)
+    excel = host_object_model_for_tokens(["excel"])
+    v16 = resolve_host_constant("xlPivotTableVersion16", excel)
+    assert v16 is not None and (v16.get("type"), v16.get("value")) == ("XlPivotTableVersionList", 6)
+    latest = resolve_host_constant("xlLatest", excel)
+    assert latest is not None and (latest.get("type"), latest.get("value")) == ("XlPythonRuntime", 1)
+    layout = resolve_host_constant("xlDialogPivotDefaultLayout", excel)
+    assert layout is not None and layout.get("value") == 1361
+    # AcCloseSave owns acSavePrompt; the modules' acPrompt is another name.
+    owned = resolve_host_constant("acSavePrompt", access)
+    assert owned is not None and owned.get("type") == "AcCloseSave"
+    module_constant = resolve_host_constant("acPrompt", access)
+    assert module_constant is not None and module_constant.get("type") is None
+
+
+_CONSTANT_CASES = [raw for raw in _RAW_CASES.values() if raw["id"].startswith("issue1736_")]
+
+
+def test_constant_fixtures_cover_every_host() -> None:
+    assert {raw.get("host") or "excel" for raw in _CONSTANT_CASES} == {"excel", "word", "powerpoint", "access"}
+    assert len([raw for raw in _CONSTANT_CASES if raw.get("host") == "access"]) > 450
+
+
+@pytest.mark.parametrize("raw", _CONSTANT_CASES, ids=[raw["id"] for raw in _CONSTANT_CASES])
+def test_measured_constant_fixture(raw: dict[str, Any]) -> None:
+    # The refused ones are not reported: ProcKind's Let, Set and Get are keywords,
+    # and Word declares emptyenum in two hidden enumerations.
+    if raw["expected"] == "accepted":
+        assert _error_codes(raw["modules"], raw.get("host") or "excel", raw["id"]) == []
