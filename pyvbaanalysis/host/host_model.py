@@ -528,7 +528,9 @@ def application_member_names(model: HostObjectModel | None = None) -> frozenset[
         return cached  # type: ignore[no-any-return]
     app_type = resolve_host_global("Application", resolved)
     members = get_host_members(app_type, resolved) if app_type is not None else []
-    global_answers = resolved.get("globalType") is not None
+    # Access names Application itself as its global object (XLIDE issue #1735).
+    global_type = resolved.get("globalType")
+    global_answers = global_type is not None and global_type != app_type
     return _APPLICATION_MEMBER_NAMES.put(  # type: ignore[no-any-return]
         frozenset(
             member["name"].lower()

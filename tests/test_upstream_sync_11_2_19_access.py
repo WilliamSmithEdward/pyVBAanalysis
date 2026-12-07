@@ -1,0 +1,141 @@
+"""Host, Access and project-option contracts from the XLIDE 11.2.19 sync.
+
+Each section names the upstream commit it ports; the cases are upstream's own
+tests for that commit.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import pytest
+from oracle_support import _DEFAULT_DOCUMENT_MODULES, _RAW_CASES, oracle_module_input, oracle_project_references
+
+from pyvbaanalysis import analyze_module, analyze_module_options_for
+from pyvbaanalysis.conditional import ConditionalCompilationEnvironment
+from pyvbaanalysis.diagnostics.model import DiagnosticSeverity
+from pyvbaanalysis.host.host_model import get_host_global_members
+from pyvbaanalysis.host.host_registry import host_object_model_for_tokens
+from pyvbaanalysis.symbols import ProjectIndex
+
+
+def _diagnostics(modules: list[dict[str, Any]], host: str, case_id: str | None = None) -> list[Any]:
+    """Every module's findings, each analyzed with the project the oracle compiled."""
+    index = ProjectIndex()
+    inputs = [oracle_module_input(module) for module in modules]
+    named = {one.module_name.lower() for one in inputs}
+    for module_input in [
+        *inputs,
+        *(
+            oracle_module_input({"name": name, "type": "document", "source": ""})
+            for name in _DEFAULT_DOCUMENT_MODULES[host]
+            if name.lower() not in named
+        ),
+    ]:
+        index.set_module(module_input)
+    references = oracle_project_references(case_id) if case_id is not None else {}
+    out: list[Any] = []
+    for module_input in inputs:
+        opts = analyze_module_options_for(
+            index,
+            module_input.module_name,
+            module_input.module_kind,
+            host=host,
+            conditional_compilation=ConditionalCompilationEnvironment(project_constants={}),
+            **references,
+        )
+        out.extend(analyze_module(module_input.source, opts))
+    return out
+
+
+def _error_codes(modules: list[dict[str, Any]], host: str, case_id: str | None = None) -> list[str]:
+    return [d.code for d in _diagnostics(modules, host, case_id) if d.severity is DiagnosticSeverity.ERROR]
+
+
+def _standard(*lines: str) -> list[dict[str, Any]]:
+    return [{"name": "XlideOracleModule", "type": "standard", "source": "\r\n".join(["Option Explicit", *lines, ""])}]
+
+
+# 340ffcad: an Access module binds every Application member bare
+# (hostGlobalNames1735.test.ts, stdoleNames.test.ts).
+
+# How many names each library's app object carries, hidden ones included.
+_MEASURED_COUNT = {"excel": 47, "word": 76, "powerpoint": 15, "access": 156}
+
+
+@pytest.mark.parametrize("host", sorted(_MEASURED_COUNT))
+def test_app_object_names_match_each_library(host: str) -> None:
+    model = host_object_model_for_tokens([host])
+    assert len(get_host_global_members(model)) == _MEASURED_COUNT[host]
+
+
+_CALL_CASES = [raw for raw in _RAW_CASES.values() if re.match(r"^issue1735_[a-z]+_call_", raw["id"])]
+
+# Refused by the VBE and not reported: a property's index, a Sub read as a value,
+# a method's result discarded, and Print's list, none of which the argument count
+# reaches.
+_CALL_KNOWN_QUIET = frozenset(
+    {
+        "Debug.Print Nz",
+        'Debug.Print DLookup("a", "b"); Nz',
+        "v = Range",
+        "Range",
+        'Range "A1"',
+        'Range "A1", "B1", "C1"',
+        "Cells 1, 2, 3",
+    }
+)
+
+
+def test_bare_call_fixtures_cover_excel_word_and_access() -> None:
+    assert {raw.get("host") or "excel" for raw in _CALL_CASES} == {"excel", "word", "access"}
+
+
+@pytest.mark.parametrize("raw", _CALL_CASES, ids=[raw["id"] for raw in _CALL_CASES])
+def test_bare_app_object_method_without_parentheses(raw: dict[str, Any]) -> None:
+    line = raw["modules"][0]["source"].split("\r\n")[3].strip()
+    got = _error_codes(raw["modules"], raw.get("host") or "excel", raw["id"])
+    if raw["expected"] == "accepted" or line in _CALL_KNOWN_QUIET:
+        assert got == [], line
+    else:
+        assert got == ["argument-count"], line
+
+
+def test_a_declared_name_keeps_its_declaration() -> None:
+    assert _error_codes(_standard("Private Sub Echo()", "End Sub", "Sub Main()", "    Echo", "End Sub"), "access") == []
+    assert (
+        _error_codes(
+            _standard("Sub Main()", "    Dim Nz As Long", "    Nz = 1", "    Debug.Print Nz + 1", "End Sub"), "access"
+        )
+        == []
+    )
+    assert (
+        _error_codes(
+            _standard(
+                "Sub Main()",
+                "    Dim v As Variant",
+                "    v = Application.Nz(1)",
+                "Echo:",
+                "    Application.Echo True",
+                "End Sub",
+            ),
+            "access",
+        )
+        == []
+    )
+
+
+def test_access_load_picture_takes_one_argument() -> None:
+    def procedure(line: str) -> list[dict[str, Any]]:
+        return _standard("Sub Main()", "    Dim p As Object", f"    {line}", "End Sub")
+
+    assert _error_codes(procedure('Set p = LoadPicture("")'), "access") == []
+    assert _error_codes(procedure('Set p = LoadPicture("", 1, 1, 0)'), "access") == ["argument-count"]
+
+
+@pytest.mark.parametrize("name", ["DLookup", "DCount", "Nz", "CurrentDb", "SysCmd", "TempVars", "CurrentUser"])
+def test_access_names_its_application_members_bare(name: str) -> None:
+    lines = ("Sub Main()", "    Dim v As Variant", f"    v = {name}", "End Sub")
+    found = [d.code for d in _diagnostics(_standard(*lines), "access") if d.code == "undeclared-variable"]
+    assert found == []
