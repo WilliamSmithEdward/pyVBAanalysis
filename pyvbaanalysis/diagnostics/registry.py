@@ -80,6 +80,8 @@ from .rules.declarations import (
     check_identifier_too_long,
     check_invalid_as_type_names,
     check_invalid_identifier_starts,
+    library_type_kind,
+    project_type_names,
     check_module_declarations_after_procedures,
     check_module_declarations_in_procedure_bodies,
     check_module_level_statements_outside_procedures,
@@ -344,6 +346,8 @@ def _missing_library_reference(ctx: RulePassContext, push: PushFn) -> None:
             project_module_names=ctx.opts.project_module_names,
             referenced_project_surfaces=ctx.opts.referenced_project_surfaces,
         ),
+        lambda name: library_type_kind(name, ctx.opts) is not None
+        or name.lower() in project_type_names(ctx.mod, ctx.activity, ctx.opts),
     )
 
 

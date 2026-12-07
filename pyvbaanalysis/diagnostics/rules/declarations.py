@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Literal, Union, cast
 
 from ...completion.type_completion import (
+    TypeCompletion,
     TypeCompletionKind,
     is_creatable_type_completion,
     resolve_type_name,
@@ -983,6 +984,147 @@ _PRINT_LIST_KEYWORDS = frozenset({"tab", "spc"})
 # The Scripting Runtime's types, which missing-library-reference judges (XLIDE issue #349).
 _SCRIPTING_TYPE_NAMES = frozenset({"dictionary", "filesystemobject", "textstream"})
 
+# VBA's standard modules, which its type library lists beside its classes and Enums.
+_VBA_MODULE_NAMES = frozenset(
+    {"constants", "conversion", "datetime", "filesystem", "financial", "information", "interaction", "math", "strings"}
+)
+
+
+def _present_libraries(opts: AnalyzeModuleOptions) -> list[str]:
+    """The libraries a project certainly has, lowercased: VBA, its host's own, and
+    those its references name."""
+    return list(
+        dict.fromkeys(
+            library.lower()
+            for library in [
+                "vba",
+                (opts.host_model or {}).get("hostName") or opts.host or "Excel",
+                *(opts.referenced_libraries or ()),
+            ]
+        )
+    )
+
+
+def project_type_names(
+    mod: ModuleNode, activity: ConditionalActivityTracker | None, opts: AnalyzeModuleOptions
+) -> set[str]:
+    """Port of projectTypeNames: the project's own types by name, lowercased: its
+    classes, document modules and UserForms, and every Type and Enum this module
+    can name, its own Private ones included."""
+    return {
+        name.lower()
+        for name in [
+            *(type_.name for type_ in opts.project_types or ()),
+            *(type_.name for type_ in opts.project_class_members or () if type_.kind != "standardModule"),
+            *(
+                member.name
+                for member in active_module_members(mod, activity)
+                if isinstance(member, (TypeNode, EnumNode))
+            ),
+        ]
+    }
+
+
+def library_type_kind(name: str, opts: AnalyzeModuleOptions) -> Literal["type", "module"] | None:
+    """Port of libraryTypeKind: what a bare name is in the libraries the project
+    has: a class or Enum (`type`), one of VBA's modules, or None when none of them
+    holds it. The libraries are read in reference order, VBA first. Where the
+    references are not known, a type the host's model carries counts too."""
+    lower = name.lower()
+    for library in _present_libraries(opts):
+        names = library_type_names(library)
+        if names is not None and lower in names:
+            return "module" if library == "vba" and lower in _VBA_MODULE_NAMES else "type"
+    if opts.referenced_libraries is None:
+        resolved = resolve_type_name(name, None, opts.host_model)
+        if resolved is not None and resolved.kind == "host":
+            return "type"
+    return None
+
+
+# A member name straight after a type name: `.Count`, `.[Count]`.
+_MEMBER_AFTER_TYPE_RE = re.compile(r"\.(?:\[[^\]\r\n]*\]|[A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _member_after_type_name(
+    source: str,
+    ref: _TypeNameRef,
+    resolved: TypeCompletion | None,
+    qualifier_names: AbstractSet[str],
+    project_types: AbstractSet[str],
+    opts: AnalyzeModuleOptions,
+) -> tuple[str, Span] | None:
+    """Port of memberAfterTypeName: a name after a type where a type is named: `New
+    Collection.Count`, `Dim c As Collection.Count`, `New Excel.Application.Name`
+    (XLIDE issue #1720, measured in Excel, Word, PowerPoint and Access 16.0). The
+    VBE reads the whole dotted name as the type, in a declaration, in `As New`, and
+    in a New expression wherever that stands:
+
+    - after a class or Enum of a library the project has, `Collection.Count`,
+      `VbMsgBoxResult.vbYes`, `stdole.StdFont.Name`: "Type mismatch";
+    - after one of VBA's modules, `Strings.Left`: "Automation type not supported
+      in Visual Basic";
+    - after a type of the project, a class, a document module, a UserForm, a Type
+      or an Enum, bare or behind the project's name: "User-defined type not
+      defined".
+
+    A name that qualifies types, a library, a project or a standard module, is not
+    judged here."""
+    if not ref.qualifier or ref.kind in ("typeOfIs", "implements"):
+        return None
+    # A qualified reference's full span runs from its qualifier to its member.
+    start = (ref.qualifier_span or ref.span).start
+    end = ref.span.end
+
+    def mismatch(type_name: str, to: int) -> tuple[str, Span]:
+        return (
+            f"'{type_name}' is a class or Enum of a library this project has, and no type is named "
+            f"inside one, so '{source[start:to]}' is no type. To read a member of a new object, "
+            "create the object first. This is a VBE compile error: Type mismatch.",
+            Span(start, to),
+        )
+
+    def undefined_type(type_name: str, to: int) -> tuple[str, Span]:
+        return (
+            f"'{type_name}' is a module or type of this project, and no type is named inside one, "
+            f"so '{source[start:to]}' is no type. This is a VBE compile error: User-defined type "
+            "not defined.",
+            Span(start, to),
+        )
+
+    qualifier = ref.qualifier.lower()
+    # `Qualifier.Type.Member`: the reference is the type, and a name follows it.
+    member = _MEMBER_AFTER_TYPE_RE.match(source[end : end + 260])
+    if member:
+        name = ref.name.lower()
+        to = end + len(member.group(0))
+        if opts.project_name and qualifier == opts.project_name.lower() and name in project_types:
+            return undefined_type(f"{ref.qualifier}.{ref.name}", to)
+        qualifier_types = library_type_names(qualifier)
+        in_library = (
+            qualifier in _present_libraries(opts)
+            and qualifier_types is not None
+            and name in qualifier_types
+            and not (qualifier == "vba" and name in _VBA_MODULE_NAMES)
+        )
+        if in_library or (opts.referenced_libraries is None and resolved is not None and resolved.kind == "host"):
+            return mismatch(f"{ref.qualifier}.{ref.name}", to)
+        return None
+    # `Type.Member`: the qualifier is the type.
+    if resolved is not None or qualifier in qualifier_names:
+        return None
+    if qualifier in project_types:
+        return undefined_type(ref.qualifier, end)
+    kind = library_type_kind(ref.qualifier, opts)
+    if kind == "module":
+        return (
+            f"'{ref.qualifier}' is a module of the VBA library, not a type, so "
+            f"'{source[start:end]}' is no type. This is a VBE compile error: Automation type not "
+            "supported in Visual Basic.",
+            Span(start, end),
+        )
+    return mismatch(ref.qualifier, end) if kind == "type" else None
+
 
 def check_invalid_as_type_names(source: str, mod: ModuleNode, activity: ConditionalActivityTracker | None, opts: AnalyzeModuleOptions, push: PushFn) -> None:
     with_events_new_spans = _collect_with_events_declaration_spans(mod, activity, True)
@@ -992,6 +1134,8 @@ def check_invalid_as_type_names(source: str, mod: ModuleNode, activity: Conditio
     own_types: set[str] | None = None
     standard_modules: set[str] | None = None
     qualified_enum_types: set[str] | None = None
+    qualifier_names: set[str] | None = None
+    project_names: set[str] | None = None
     for ref in _collect_type_name_references(source, mod):
         if activity is not None and activity.is_inactive(ref.span):
             continue
@@ -1042,6 +1186,26 @@ def check_invalid_as_type_names(source: str, mod: ModuleNode, activity: Conditio
                 ref.span,
             )
             continue
+        if ref.qualifier:
+            if qualifier_names is None:
+                qualifier_names = {
+                    name.lower()
+                    for name in [
+                        "vba",
+                        (opts.host_model or {}).get("hostName") or opts.host or "Excel",
+                        opts.project_name or "",
+                        *(opts.referenced_libraries or ()),
+                        *(opts.referenced_projects or ()),
+                        *(type_.name for type_ in opts.project_class_members or () if type_.kind == "standardModule"),
+                        *([opts.module_name] if opts.module_kind == ModuleSymbolKind.STANDARD and opts.module_name else []),
+                    ]
+                }
+            if project_names is None:
+                project_names = project_type_names(mod, activity, opts)
+            class_use = _member_after_type_name(source, ref, resolved, qualifier_names, project_names, opts)
+            if class_use is not None:
+                push("invalidAsTypeName", class_use[0], class_use[1])
+                continue
         # `Dim t As Tab` is a Syntax error even in Excel, whose library has a
         # Tab type: unqualified, the Print keyword wins (XLIDE issue #1413,
         # measured in Excel, Word, PowerPoint and Access 16.0). Excel.Tab compiles.

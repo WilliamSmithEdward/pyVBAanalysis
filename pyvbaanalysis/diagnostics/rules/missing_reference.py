@@ -28,7 +28,7 @@ be proven, so the rule stays silent rather than guess.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
@@ -285,6 +285,7 @@ def check_missing_library_reference(
     symbols: ModuleSymbols | None = None,
     project_visible_symbols: Sequence[VbaSymbol] | None = None,
     project: ProjectNames | None = None,
+    is_type_name: Callable[[str], bool] = lambda _name: False,
 ) -> None:
     """Module rule: a type or constant qualified with an Office library the project
     does not reference.
@@ -299,6 +300,10 @@ def check_missing_library_reference(
     The port's `references_known` gate holds the libraries XLIDE can add; a library
     it cannot add is judged under its own, stronger gate (`project` must carry the
     references, the project's name and its modules), as upstream does.
+
+    `is_type_name` says whether a name is a type, a library's or the project's:
+    `Collection.Count` names no library, and invalid-as-type-name reports it (XLIDE
+    issue #1720).
     """
     present = _libraries_in_model(model)
     # Nothing is known about any library, so nothing can be said about one being
@@ -333,7 +338,13 @@ def check_missing_library_reference(
             if not judged:
                 qualifiers = _known_qualifiers(model, project_modules, project)
                 judged = True
-            if type_qualifier and qualifiers is not None and lower not in qualifiers and lower not in seen:
+            if (
+                type_qualifier
+                and qualifiers is not None
+                and lower not in qualifiers
+                and lower not in seen
+                and not is_type_name(found_library)
+            ):
                 seen.add(lower)
                 push(
                     "missingLibraryReference",
