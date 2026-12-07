@@ -42,6 +42,8 @@ from ...host.host_model import (
     HostObjectModel,
     get_excel_object_model,
     get_host_members,
+    is_office_library_value,
+    office_library_unreferenced,
     resolve_host_enum,
     resolve_host_global_member,
 )
@@ -100,6 +102,7 @@ from ..callable_signatures import (
     is_non_callable_symbol,
 )
 from ..context import PushFn, statement_tokens
+from ..drawing_forms import is_drawing_form_word
 from ..model import VbaCreateProcedureStubData, VbaDiagnosticData, VbaEdit
 from ..walker import (
     ProcedureStatementVisitor,
@@ -957,9 +960,20 @@ def check_undeclared_variables(
     # references compile, in any case, bracketed or continued (XLIDE issue #1495,
     # measured in Excel, Word, PowerPoint and Access 16.0).
     library_qualifiers = _library_qualifier_names(host_model, referenced_hosts, project)
+    # Without the Office reference, an Access database's until one is added,
+    # Office's constants, enums and its own name are "Variable not defined"
+    # (measured in Access 16.0), though the host model merges them in.
+    office_unreferenced = office_library_unreferenced(project.referenced_libraries)
 
     def is_library_name(lower: str) -> bool:
-        return lower == "vba" or lower in library_qualifiers
+        return lower == "vba" or (
+            lower in library_qualifiers and not (office_unreferenced and lower == "office")
+        )
+
+    def is_host_value(name: str) -> bool:
+        return (
+            resolve_host_constant(name, host_model) is not None or resolve_host_enum(name, host_model) is not None
+        ) and not (office_unreferenced and is_office_library_value(name, host_model))
 
     referenced_names = _referenced_project_bare_names(project.referenced_project_surfaces)
     # Behind a referenced project that was not read, a name the rule cannot place is
@@ -1023,6 +1037,9 @@ def check_undeclared_variables(
             # Excel 16.0). In a standard module Me has its own rule.
             or (lower == "me" and module_kind is not None and module_kind is not ModuleSymbolKind.STANDARD)
             or lower in redim_declared
+            # Step and the B and BF flags of a drawing method's special form,
+            # `Me.Line Step(1, 1)-(2, 2), , BF` (drawing_forms.py).
+            or (span is not None and is_drawing_form_word(source, span))
             # A UserForm's controls are members the designer declared, not the
             # module's text; referring to one is correct VBA.
             or lower in implicit_member_names
@@ -1037,10 +1054,9 @@ def check_undeclared_variables(
             # Members of the host's hidden Global interface are callable bare
             # (Word's InchesToPoints, Excel's Union), XLIDE #34.
             or resolve_host_global_member(name, host_model) is not None
-            or resolve_host_constant(name, host_model) is not None
             # An enum name is a legal qualifier: `XlAxisType.xlCategory` is ordinary
             # VBA, and Option Explicit called the qualifier undeclared.
-            or resolve_host_enum(name, host_model) is not None
+            or is_host_value(name)
             or resolve_runtime_constant(name) is not None
             or resolve_runtime_object(name) is not None
             or resolve_runtime_function(name) is not None

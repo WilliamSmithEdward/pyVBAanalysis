@@ -469,18 +469,6 @@ def _string_literal_words_in(source: str) -> frozenset[str]:
     return frozenset(words)
 
 
-def _mentioned_names_in(source: str) -> frozenset[str]:
-    """The lowercased names one module mentions: its identifiers, and the
-    identifier-shaped words of its strings."""
-    names: set[str] = set()
-    for token in tokenize_cached(source):
-        if token.kind is TokenKind.IDENTIFIER:
-            names.add(token.raw_text.lower())
-        elif token.kind is TokenKind.STRING_LITERAL:
-            names.update(identifier_words(token.raw_text))
-    return frozenset(names)
-
-
 class ProjectIndex:
     """A project-wide symbol index built from a set of module sources."""
 
@@ -496,7 +484,6 @@ class ProjectIndex:
         "_module_document_types",
         "_module_string_literal_words",
         "_module_written_names",
-        "_module_mentioned_names",
         "_query_cache",
     )
 
@@ -516,10 +503,9 @@ class ProjectIndex:
         # The whole-project set unions these; re-tokenizing every module for it was
         # one full lex per module per project build (XLIDE issue #139).
         self._module_string_literal_words: dict[str, frozenset[str]] = {}
-        # The names each module's code may write (XLIDE issue #241), and the
-        # names it mentions, computed when first asked.
+        # The names each module's code may write (XLIDE issue #241), computed when
+        # first asked.
         self._module_written_names: dict[str, AbstractSet[str]] = {}
-        self._module_mentioned_names: dict[str, frozenset[str]] = {}
         self._query_cache: dict[str, object] = {}
 
     # --- mutation ---------------------------------------------------------
@@ -540,7 +526,6 @@ class ProjectIndex:
         self._module_sources[key] = input.source
         self._module_string_literal_words[key] = _string_literal_words_in(input.source)
         self._module_written_names.pop(key, None)
-        self._module_mentioned_names.pop(key, None)
         _set_or_forget(self._module_implicit_members, key, input.implicit_members)
         _set_or_forget(self._module_predeclared_ids, key, input.predeclared_id)
         _set_or_forget(self._module_designer_classes, key, input.designer_class)
@@ -554,7 +539,6 @@ class ProjectIndex:
         self._module_sources.pop(key, None)
         self._module_string_literal_words.pop(key, None)
         self._module_written_names.pop(key, None)
-        self._module_mentioned_names.pop(key, None)
         self._module_implicit_members.pop(key, None)
         self._module_predeclared_ids.pop(key, None)
         self._module_designer_classes.pop(key, None)
@@ -686,25 +670,6 @@ class ProjectIndex:
 
     def module_names(self) -> list[str]:
         return [m.module_name for m in self._modules.values()]
-
-    def name_mentions(self) -> Mapping[str, int]:
-        """How many modules mention each lowercased name, as an identifier or a
-        word inside a string (XLIDE issue #315). A form's control that one module
-        alone names can be reached from nowhere else, short of the Controls
-        collection."""
-
-        def compute() -> dict[str, int]:
-            counts: dict[str, int] = {}
-            for key, source in self._module_sources.items():
-                module_names = self._module_mentioned_names.get(key)
-                if module_names is None:
-                    module_names = _mentioned_names_in(source)
-                    self._module_mentioned_names[key] = module_names
-                for name in module_names:
-                    counts[name] = counts.get(name, 0) + 1
-            return counts
-
-        return self._cached("nameMentions", compute)
 
     def written_names(self) -> AbstractSet[str]:
         """Lowercased names any module's code may write: an assignment target, a

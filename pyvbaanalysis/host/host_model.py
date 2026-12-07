@@ -51,6 +51,9 @@ class HostConstant(TypedDict, total=False):
     type: str
     value: str | int
     source: str
+    # The type library hides this constant (XLIDE issue #1736): it compiles, so it
+    # is resolved, and completion never proposes it.
+    hidden: bool
 
 
 class HostEnum(TypedDict, total=False):
@@ -384,6 +387,29 @@ def resolve_host_constant(name: str, model: HostObjectModel | None = None) -> Ho
     return _host_constant_index(_default(model)).get(name.lower())
 
 
+def office_library_unreferenced(referenced_libraries: Sequence[str] | None) -> bool:
+    """Whether a project's read references leave out the Office library. A new
+    Access database references VBA, Access, stdole and DAO only, and there
+    `msoTrue`, `MsoTriState.msoTrue`, `Office.msoTrue` and `Dim fd As FileDialog`
+    do not compile, while `Application.FileDialog(3).Title` does (measured in
+    Access 16.0). References not read judge nothing."""
+    return (
+        referenced_libraries is not None
+        and len(referenced_libraries) > 0
+        and not any(name.lower() == "office" for name in referenced_libraries)
+    )
+
+
+def is_office_library_value(name: str, model: HostObjectModel | None) -> bool:
+    """Whether a host enum, or a host constant by its enum, is the Office library's."""
+    enumeration = resolve_host_enum(name, model)
+    if enumeration is None:
+        constant = resolve_host_constant(name, model)
+        enumeration = resolve_host_enum((constant.get("type") if constant is not None else None) or "", model)
+    library = enumeration.get("library") if enumeration is not None else None
+    return library is not None and library.lower() == "office"
+
+
 def get_host_enums(model: HostObjectModel | None = None) -> list[HostEnum]:
     """The enumerations the host library declares, for type positions."""
     return list((_default(model).get("enums") or {}).values())
@@ -528,7 +554,9 @@ def application_member_names(model: HostObjectModel | None = None) -> frozenset[
         return cached  # type: ignore[no-any-return]
     app_type = resolve_host_global("Application", resolved)
     members = get_host_members(app_type, resolved) if app_type is not None else []
-    global_answers = resolved.get("globalType") is not None
+    # Access names Application itself as its global object (XLIDE issue #1735).
+    global_type = resolved.get("globalType")
+    global_answers = global_type is not None and global_type != app_type
     return _APPLICATION_MEMBER_NAMES.put(  # type: ignore[no-any-return]
         frozenset(
             member["name"].lower()

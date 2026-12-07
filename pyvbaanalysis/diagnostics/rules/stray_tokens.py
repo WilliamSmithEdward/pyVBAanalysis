@@ -26,6 +26,7 @@ from ...lexer.token_kinds import TokenKind, VbaToken
 from ...lexer.tokenize import tokenize_cached
 from ...parser.nodes import Span
 from ..context import PushFn
+from ..drawing_forms import drawing_form_at
 from ..walker import token_text
 
 _MAX_LINE_LENGTH = 1023
@@ -129,7 +130,9 @@ def check_stray_characters(
             and not (activity is not None and activity.is_inactive(span))
         ):
             head = token_text(statement_head) if statement_head is not None else ""
-            if head not in _PRINT_LIKE:
+            # `Me.Print "x";` is a report's Print list (drawing_forms.py).
+            form = drawing_form_at(source, tok.start) if head not in _PRINT_LIKE else None
+            if head not in _PRINT_LIKE and (form is None or form.method != "print"):
                 push(
                     "strayCharacter",
                     "A ';' ends no VBA statement: it separates items only in a Print or Write "

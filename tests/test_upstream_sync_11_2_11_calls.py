@@ -593,14 +593,17 @@ _STDOLE_REFUSED_AS = {
     "for_gray": "undeclared-variable",
     "input_color": "undeclared-variable",
     "const_loadpicture": "undeclared-variable",
+    # Access's own Application.LoadPicture takes one argument (XLIDE 340ffcad).
+    "loadpicture_four": "argument-count",
+    "loadpicture_five": "argument-count",
+    "loadpicture_noarg": "argument-count",
 }
-# Refused by the VBE and not reported, as upstream has it: LoadPicture's
-# arguments are checked in a statement call only, and Access's own
-# Application.LoadPicture is not arity-checked.
+# Refused by the VBE and not reported, as upstream has it: stdole's LoadPicture
+# has its arguments checked in a statement call only. Access binds its own
+# Application.LoadPicture, which takes exactly one argument and is checked; a
+# Const's value may use it unreported.
 _STDOLE_KNOWN_QUIET: dict[str, tuple[str, ...] | None] = {
-    "loadpicture_five": None,
-    "loadpicture_four": ("access",),
-    "loadpicture_noarg": ("access",),
+    "loadpicture_five": ("excel", "word", "powerpoint"),
     "const_loadpicture": ("access",),
 }
 
@@ -668,7 +671,9 @@ def test_1665_a_hosts_own_loadpicture_keeps_its_arguments() -> None:
     opts = AnalyzeModuleOptions(host="vb6", module_name="Module1", module_kind=ModuleSymbolKind.STANDARD)
     found = analyze_module(_stdole_procedure('LoadPicture "", 0, 0, 1, 1'), opts)
     assert [d for d in found if d.code == "argument-count"] == []
-    assert _date_codes(_stdole_procedure('Set p = LoadPicture("", 1, 1, 0)'), "access") == []
+    # Access binds its own Application.LoadPicture, which takes one (XLIDE 340ffcad).
+    assert _date_codes(_stdole_procedure('Set p = LoadPicture("")'), "access") == []
+    assert _date_codes(_stdole_procedure('Set p = LoadPicture("", 1, 1, 0)'), "access") == ["argument-count"]
 
 
 @pytest.mark.parametrize("lines, expected", [

@@ -31,6 +31,7 @@ from ...conditional import (
     ConditionalActivityTracker,
     collect_conditional_directives,
 )
+from ...host.host_model import office_library_unreferenced
 from ...host.library_type_names import library_type_names
 from ...identity_cache import IdentityLru
 from ...js_compat import JS_WHITESPACE, js_trim
@@ -1154,11 +1155,7 @@ def check_invalid_as_type_names(source: str, mod: ModuleNode, activity: Conditio
                 if opts.module_kind == ModuleSymbolKind.STANDARD and opts.module_name:
                     standard_modules.add(opts.module_name.lower())
             if own_types is None:
-                own_types = {
-                    member.name.lower()
-                    for member in active_module_members(mod, activity)
-                    if isinstance(member, (TypeNode, EnumNode))
-                }
+                own_types = _active_type_names(mod, activity)
             if lower in standard_modules and lower not in own_types:
                 if self_reporting_spans is None:
                     self_reporting_spans = _collect_self_reporting_declaration_spans(mod, activity)
@@ -1234,6 +1231,36 @@ def check_invalid_as_type_names(source: str, mod: ModuleNode, activity: Conditio
                 ref.span,
             )
             continue
+        # Office's types, FileDialog, CommandBar and the MsoTriState enum, are in
+        # every host's model, but a project without the Office reference cannot
+        # name them: an Access database until one is added (measured in Access
+        # 16.0). `Office.FileDialog` is missing-library-reference's.
+        office_names = library_type_names("office")
+        if (
+            resolved is not None
+            and resolved.kind in ("host", "enum")
+            and not ref.qualifier
+            and office_library_unreferenced(opts.referenced_libraries)
+            and office_names is not None
+            and ref.name.lower() in office_names
+            and not any(type_.name.lower() == ref.name.lower() for type_ in opts.project_types or ())
+        ):
+            if own_types is None:
+                own_types = _active_type_names(mod, activity)
+            office_libraries = _referenced_type_names(opts)
+            if (
+                ref.name.lower() not in own_types
+                and office_libraries is not None
+                and all(names is not None and ref.name.lower() not in names for names in office_libraries)
+            ):
+                push(
+                    "invalidAsTypeName",
+                    f"'{ref.name}' is a type of the Office library, which this project does not "
+                    "reference. Add a reference to the Microsoft Office Object Library, or declare it "
+                    "As Object. This is a VBE compile error: User-defined type not defined.",
+                    ref.span,
+                )
+                continue
         if resolved is not None:
             continue
         referenced = _referenced_project_type(ref, opts)
@@ -1316,20 +1343,9 @@ def check_invalid_as_type_names(source: str, mod: ModuleNode, activity: Conditio
         # all known (XLIDE issue #234, measured in Excel 16.0).
         # The Scripting Runtime's own types are missing-library-reference's, which
         # names the reference to add.
-        libraries = (
-            [
-                _library_or_read_project_type_names(library, opts.referenced_project_surfaces)
-                for library in (dict.fromkeys(["VBA", (opts.host_model or {}).get("hostName", opts.host or "Excel"), *opts.referenced_libraries]) if opts.referenced_libraries else opts.referenced_libraries)
-            ]
-            if opts.referenced_libraries is not None
-            else None
-        )
+        libraries = _referenced_type_names(opts)
         if own_types is None:
-            own_types = {
-                member.name.lower()
-                for member in active_module_members(mod, activity)
-                if isinstance(member, (TypeNode, EnumNode))
-            }
+            own_types = _active_type_names(mod, activity)
         name_lower = ref.name.lower()
         if (
             not ref.qualifier
@@ -1377,6 +1393,38 @@ def _referenced_project_type(
         module is not None,
         module is not None and module.kind is ModuleSymbolKind.CLASS and module.name.lower() == lower,
     )
+
+
+def _active_type_names(mod: ModuleNode, activity: ConditionalActivityTracker | None) -> set[str]:
+    """The Types and Enums the module declares itself, lowercased."""
+    return {
+        member.name.lower()
+        for member in active_module_members(mod, activity)
+        if isinstance(member, (TypeNode, EnumNode))
+    }
+
+
+def _referenced_type_names(opts: AnalyzeModuleOptions) -> list[AbstractSet[str] | None] | None:
+    """The type names of each library the project references, None for one XLIDE
+    has not read; None in all where the references are not known. The dir stream
+    omits the implicit VBA and container-host libraries, which still contribute
+    types when only stdole and Office are recorded."""
+    if opts.referenced_libraries is None:
+        return None
+    return [
+        _library_or_read_project_type_names(library, opts.referenced_project_surfaces)
+        for library in (
+            dict.fromkeys(
+                [
+                    "VBA",
+                    (opts.host_model or {}).get("hostName", opts.host or "Excel"),
+                    *opts.referenced_libraries,
+                ]
+            )
+            if opts.referenced_libraries
+            else opts.referenced_libraries
+        )
+    ]
 
 
 def _library_or_read_project_type_names(

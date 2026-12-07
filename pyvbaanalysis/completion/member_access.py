@@ -1685,7 +1685,11 @@ def _resolve_any_member_return_type(
 
 
 def _apply_default_member_return_type(
-    type_name: str | None, has_arguments: bool, ctx: MemberCompletionContext
+    type_name: str | None,
+    has_arguments: bool,
+    ctx: MemberCompletionContext,
+    # How many default members deep this index has passed: a library cycle ends.
+    depth: int = 0,
 ) -> str | None:
     if not type_name or not has_arguments:
         return type_name
@@ -1709,8 +1713,51 @@ def _apply_default_member_return_type(
                 for item in union
             ]
         )
+    # `Me("txtName").Value` in an Access form reaches its designer class's default
+    # member, Access.Form's Controls, which is late bound: it compiles (measured in
+    # Access 16.0). Where the designer has no default member to index, the project
+    # type stays.
+    combined = _parse_combined_type_key(type_name)
+    designer_class: str | None
+    if combined is not None:
+        designer_class = combined[1]
+    elif type_name.startswith(_PROJECT_TYPE_PREFIX):
+        project_type = _project_class_members_by_name(ctx).get(type_name[len(_PROJECT_TYPE_PREFIX) :])
+        designer_class = project_type.designer_class if project_type is not None else None
+    else:
+        designer_class = None
+    if designer_class and depth < 3:
+        indexed = _apply_default_member_return_type(designer_class, True, ctx, depth + 1)
+        return type_name if indexed == designer_class else indexed
+    if type_name.startswith(_PROJECT_TYPE_PREFIX) or type_name.startswith(_COMBINED_TYPE_PREFIX):
+        return type_name
     resolved = _host_member_return(type_name, "Item", ctx.model)
-    return resolved.type if resolved is not None else type_name
+    if resolved is not None:
+        return resolved.type
+    # An index passes through a default property that takes none to the object it
+    # returns, when that object has an Item to take it: Access.Form's Controls,
+    # whose Item is As Object.
+    pass_through = HOST_DEFAULT_MEMBERS.get(type_name)
+    if (
+        depth < 3
+        and pass_through is not None
+        and pass_through.kind == "property"
+        and pass_through.required == 0
+        and any(m["name"].lower() == "item" for m in get_host_members(pass_through.returns, ctx.model))
+    ):
+        return _apply_default_member_return_type(pass_through.returns, True, ctx, depth + 1)
+    # An Item the library types As Object and names no class for is late bound:
+    # `c.Controls(0).Caption` reads Caption on what Access's Children returns, and
+    # compiles (XLIDE issue #1755). Indexing does not leave the collection's own
+    # type behind.
+    return (
+        None
+        if any(
+            m["name"].lower() == "item" and m.get("declaredType") == "Object"
+            for m in get_host_members(type_name, ctx.model)
+        )
+        else type_name
+    )
 
 
 def _msforms_member_return(owner_type: str, member_name: str) -> _ResolvedMemberReturn | None:

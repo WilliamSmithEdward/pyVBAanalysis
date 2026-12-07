@@ -20,7 +20,7 @@ _Judged = Mapping[str, FormControlInfo]
 _DIGITS = re.compile(r"^[0-9]+\Z")
 
 
-def check_form_contents(source: str, mod: ModuleNode, controls: Sequence[FormControlInfo] | None, name_mentions: Mapping[str, int] | None, activity: ConditionalActivityTracker | None, push: PushFn) -> None:
+def check_form_contents(source: str, mod: ModuleNode, controls: Sequence[FormControlInfo] | None, activity: ConditionalActivityTracker | None, push: PushFn) -> None:
     if not controls:
         return
     known = {control.name.lower(): control for control in controls}
