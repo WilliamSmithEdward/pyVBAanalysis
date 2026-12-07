@@ -11,6 +11,7 @@ import re
 from typing import Any
 
 import pytest
+from oracle_support import CASES, oracle_false_positives
 
 from pyvbaanalysis import analyze_module, analyze_project
 from pyvbaanalysis.diagnostics import AnalyzeModuleOptions
@@ -499,3 +500,47 @@ def test_1732_trailing_plus_is_reported_once_on_its_operator() -> None:
         hits = [d for d in analyze_module(source) if d.code == "invalid-expression-syntax"]
         assert len(hits) == 1
         assert source[hits[0].span.start : hits[0].span.end] == "+"
+
+
+# 88f9f179: a bang access beside an operator is a member access
+# (bangRightOperand1743.test.ts, the issue1743_* oracle cases).
+
+_BANG_RULES = frozenset({"collection-operand", "object-default-value"})
+_BANG_CASES = [case for case_id, case in CASES.items() if case_id.startswith("issue1743_")]
+
+
+def test_1743_cases_cover_every_office_host() -> None:
+    assert len(_BANG_CASES) == 228
+    assert {case_id.split("_")[1] for case_id in CASES if case_id.startswith("issue1743_")} == {
+        "excel", "word", "powerpoint", "access"
+    }
+
+
+@pytest.mark.parametrize("case", _BANG_CASES, ids=[case.id for case in _BANG_CASES])
+def test_1743_bang_access_is_a_member_access(case: Any) -> None:
+    # An Object read whole is a runtime error on a compile-only case, not a
+    # false positive (oracle_support.accepted_case_constrains).
+    if case.expected == "accepted":
+        assert oracle_false_positives(case, tuple(_BANG_RULES)) == set()
+
+
+def _bang_probe(line: str, declare: str) -> str:
+    return "\r\n".join(
+        ["Option Explicit", "", "Public Sub Probe()", "    Dim s As String", f"    {declare}", f"    {line}",
+         "    Debug.Print s", "End Sub", ""]
+    )
+
+
+@pytest.mark.parametrize("host", list(_HOSTS))
+def test_1743_collection_and_dictionary_read_by_key(host: str) -> None:
+    def codes(source: str) -> set[str]:
+        found = analyze_project([ModuleInput("XlideOracleModule", ModuleSymbolKind.STANDARD, source)], host=host)
+        return {d.code for d in found["XlideOracleModule"]} & _BANG_RULES
+
+    dictionary = 'Dim d As Object\r\n    Set d = CreateObject("Scripting.Dictionary")'
+    for line in ['s = "x" & d!Key', 's = d!Key & "x"', 's = d!Key', 's = "x" & d("Key")']:
+        assert codes(_bang_probe(line, dictionary)) == set(), line
+    assert codes(_bang_probe('s = "x" & d', dictionary)) != set()
+    for line in ['s = "x" & c!Key', 's = c!Key & "x"', 's = c!Key', 'If c!Key = "x" Then s = "y"']:
+        assert codes(_bang_probe(line, "Dim c As New Collection")) == set(), line
+    assert codes(_bang_probe('s = "x" & c', "Dim c As New Collection")) != set()

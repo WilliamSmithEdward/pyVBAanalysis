@@ -478,6 +478,7 @@ def _check_procedure(
                 if (
                     not name
                     or _raw_at(toks, i - 1) == "."
+                    or _raw_at(toks, i - 1) == "!"
                     or _raw_at(toks, i + 1) == ":="
                     or i == eq - 1
                 ):
@@ -556,7 +557,9 @@ def _check_procedure(
                             at(i),
                         )
                         continue
-                if _raw_at(toks, i + 1) != "(" and _raw_at(toks, i + 1) != "." and indexed(lower):
+                # `"x" & rst!Field1` reads a Field, not the Recordset (XLIDE issue #1743).
+                member_after = _raw_at(toks, i + 1) in ("(", ".", "!")
+                if not member_after and indexed(lower):
                     type_name = env[lower]
                     # A Collection's is builtin-arguments' (issue #242).
                     if value_call and normalize_type(type_name) != "collection":
@@ -601,7 +604,7 @@ def _check_procedure(
                     cast(
                         "_HoldingDefault | None", object_holding_default(env.get(lower), member_ctx)
                     )
-                    if _raw_at(toks, i + 1) != "(" and _raw_at(toks, i + 1) != "." and lower in env
+                    if not member_after and lower in env
                     else None
                 )
                 if holding:
