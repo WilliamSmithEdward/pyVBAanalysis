@@ -11,13 +11,14 @@ import re
 from typing import Any
 
 import pytest
-from oracle_support import CASES, oracle_false_positives
+from oracle_support import CASES, oracle_false_positives, oracle_module_input
 
 from pyvbaanalysis import analyze_module, analyze_project
+from pyvbaanalysis.conditional import ConditionalCompilationEnvironment
 from pyvbaanalysis.diagnostics import AnalyzeModuleOptions
 from pyvbaanalysis.diagnostics.model import DiagnosticSeverity
 from pyvbaanalysis.evidence import DATA_DIR
-from pyvbaanalysis.symbols import ModuleInput, ModuleSymbolKind
+from pyvbaanalysis.symbols import BuildModuleSymbolsOptions, ModuleInput, ModuleSymbolKind, build_module_symbols
 
 _ORACLE: list[dict[str, Any]] = json.loads((DATA_DIR / "vbe_oracle_cases.json").read_text(encoding="utf-8"))["cases"]
 
@@ -544,3 +545,109 @@ def test_1743_collection_and_dictionary_read_by_key(host: str) -> None:
     for line in ['s = "x" & c!Key', 's = c!Key & "x"', 's = c!Key', 'If c!Key = "x" Then s = "y"']:
         assert codes(_bang_probe(line, "Dim c As New Collection")) == set(), line
     assert codes(_bang_probe('s = "x" & c', "Dim c As New Collection")) != set()
+
+
+# 1d9ddd0e: a procedure header split across #If arms is declared
+# (splitProcedureHeader1751.test.ts, the issue1751_* oracle cases).
+
+_SPLIT_CASES = [case for case in _ORACLE if case["id"].startswith("issue1751_")]
+
+
+def _split_errors(
+    modules: list[ModuleInput], project_constants: dict[str, Any] | None = None, host: str = "excel"
+) -> list[str]:
+    found = analyze_project(
+        modules,
+        host=host,
+        conditional_compilation=ConditionalCompilationEnvironment(project_constants=project_constants or {}),
+    )
+    return [
+        f"{name}: {d.code}: {d.message}"
+        for name, diagnostics in found.items()
+        for d in diagnostics
+        if d.severity is DiagnosticSeverity.ERROR
+    ]
+
+
+def _split_sources(sources: dict[str, list[str]], project_constants: dict[str, Any] | None = None) -> list[str]:
+    modules = [
+        ModuleInput(name, ModuleSymbolKind.STANDARD, "\r\n".join([*lines, ""])) for name, lines in sources.items()
+    ]
+    return _split_errors(modules, project_constants)
+
+
+def _split(constant: list[str]) -> list[str]:
+    return [
+        "Option Explicit", *constant, "#If X Then", "Public Function F() As Long", "#Else",
+        "Public Function F() As Integer", "#End If", "    F = 1", "End Function", "",
+        "Public Sub UseIt()", "    Debug.Print TypeName(F)", "End Sub",
+    ]
+
+
+def test_1751_has_every_measured_case() -> None:
+    assert len(_SPLIT_CASES) == 16
+
+
+@pytest.mark.parametrize("case", _SPLIT_CASES, ids=[case["id"] for case in _SPLIT_CASES])
+def test_1751_measured_split_header_compiles(case: dict[str, Any]) -> None:
+    assert case["expected"] == "accepted"
+    modules = [oracle_module_input(module) for module in case["modules"]]
+    assert _split_errors(modules, host=case.get("host", "excel")) == []
+
+
+def test_1751_declared_whichever_arm_is_live() -> None:
+    assert _split_sources({"Module1": _split(["#Const X = True"])}) == []
+    assert _split_sources({"Module1": _split(["#Const X = False"])}) == []
+    assert _split_sources({"Module1": _split([])}, {"X": -1}) == []
+    assert _split_sources({"Module1": _split([])}, {"X": 0}) == []
+
+
+def _split_symbol(source: str) -> Any:
+    symbols = build_module_symbols(
+        "Module1",
+        ModuleSymbolKind.STANDARD,
+        source,
+        BuildModuleSymbolsOptions(conditional_compilation=ConditionalCompilationEnvironment(project_constants={})),
+    )
+    return next(symbol for symbol in symbols.all if symbol.name == "F")
+
+
+def test_1751_declared_when_an_elseif_arm_is_live() -> None:
+    source = [
+        "Option Explicit", "#Const X = 0", "#Const Y = 1", "#If X Then", "Public Function F() As Long",
+        "#ElseIf Y Then", "Public Function F() As Integer", "#Else", "Public Function F() As String", "#End If",
+        "    F = 1", "End Function", "", "Public Sub UseIt()", "    Debug.Print F", "End Sub",
+    ]
+    assert _split_sources({"Module1": source}) == []
+    assert _split_symbol("\r\n".join([*source, ""])).as_type == "Integer"
+
+
+def test_1751_takes_the_live_headers_signature() -> None:
+    source = "\r\n".join([*_split(["#Const X = False"]), ""])
+    symbol = _split_symbol(source)
+    assert symbol.as_type == "Integer"
+    assert symbol.name_span.start == source.index("Function F() As Integer") + len("Function ")
+
+
+def test_1751_declares_a_sub_split_the_same_way_and_its_parameters() -> None:
+    source = [
+        "Option Explicit", "#Const X = False", "#If X Then", "Public Sub S(ByVal a As Long)", "#Else",
+        "Public Sub S(ByVal b As Integer)", "#End If", "    Debug.Print b", "End Sub", "",
+        "Public Sub UseIt()", "    S 1", "End Sub",
+    ]
+    assert _split_sources({"Module1": source}) == []
+
+
+def test_1751_declared_to_another_module() -> None:
+    assert _split_sources({
+        "Module1": _split(["#Const X = False"])[:10],
+        "Module2": ["Option Explicit", "Public Sub Other()", "    Debug.Print F", "End Sub"],
+    }) == []
+
+
+def test_1751_still_reports_a_use_no_arm_declares() -> None:
+    source = [
+        "Option Explicit", "#Const X = 0", "#If X Then", "Public Function F() As Long", "    F = 1",
+        "End Function", "#End If", "", "Public Sub UseIt()", "    Debug.Print F", "End Sub",
+    ]
+    assert "'F'" in "\n".join(_split_sources({"Module1": source}))
