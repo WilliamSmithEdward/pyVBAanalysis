@@ -10,7 +10,7 @@ from pyvbaanalysis.evidence import DATA_DIR, load_audit, load_manifest, load_ora
 def test_oracle_cases_load() -> None:
     cases = load_oracle_cases()
     manifest = load_manifest()
-    assert len(cases) == manifest["oracleCaseCount"] == 17975
+    assert len(cases) == manifest["oracleCaseCount"] == 20931
     assert all(c.modules for c in cases)
     # A document module a case only needs to exist (Sheet1, ThisWorkbook) has no
     # code of its own since XLIDE 11.2.1; every case still has some.
