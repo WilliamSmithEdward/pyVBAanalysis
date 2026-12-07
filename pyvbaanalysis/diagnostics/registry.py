@@ -80,6 +80,8 @@ from .rules.declarations import (
     check_identifier_too_long,
     check_invalid_as_type_names,
     check_invalid_identifier_starts,
+    library_type_kind,
+    project_type_names,
     check_module_declarations_after_procedures,
     check_module_declarations_in_procedure_bodies,
     check_module_level_statements_outside_procedures,
@@ -344,6 +346,8 @@ def _missing_library_reference(ctx: RulePassContext, push: PushFn) -> None:
             project_module_names=ctx.opts.project_module_names,
             referenced_project_surfaces=ctx.opts.referenced_project_surfaces,
         ),
+        lambda name: library_type_kind(name, ctx.opts) is not None
+        or name.lower() in project_type_names(ctx.mod, ctx.activity, ctx.opts),
     )
 
 
@@ -627,7 +631,7 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     DiagnosticRuleEntry(
         name="formContents",
         run=lambda ctx, push: check_form_contents(
-            ctx.source, ctx.mod, ctx.opts.implicit_members, ctx.opts.project_name_mentions, ctx.activity, push
+            ctx.source, ctx.mod, ctx.opts.implicit_members, ctx.activity, push
         ),
     ),
     DiagnosticRuleEntry(
@@ -774,7 +778,7 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     DiagnosticRuleEntry(
         name="invalidExpressionSyntax",
         procedure_statements=lambda ctx, push: check_invalid_expression_syntax(
-            ctx.source, ctx.symbols, ctx.opts.project_visible_symbols, push
+            ctx.source, ctx.symbols, ctx.opts.project_visible_symbols, push, ctx.activity
         ),
     ),
     DiagnosticRuleEntry(
@@ -1017,7 +1021,7 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     DiagnosticRuleEntry(
         name="expressionCallParens",
         procedure_statements=lambda ctx, push: check_expression_call_parens(
-            ctx.source, ctx.symbols, ctx.opts.project_procedures, ctx.opts.project_visible_symbols, push
+            ctx.source, ctx.symbols, ctx.opts.project_procedures, ctx.opts.project_visible_symbols, push, ctx.activity
         ),
     ),
     DiagnosticRuleEntry(

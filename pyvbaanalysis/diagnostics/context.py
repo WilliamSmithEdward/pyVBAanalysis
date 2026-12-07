@@ -142,10 +142,6 @@ class AnalyzeModuleOptions:
     # value, which the runtime rules use (XLIDE issue #241). When omitted, a Public
     # variable is never taken as unchanged.
     project_written_names: AbstractSet[str] | None = None
-    # How many modules of the project mention each lowercased name (from
-    # ProjectIndex.name_mentions). A form's list or MultiPage that only its own
-    # module names is judged from the designer's contents (XLIDE issue #315).
-    project_name_mentions: Mapping[str, int] | None = None
     # The sheets of the workbook the project lives in, as saved, in tab order
     # (XLIDE issue #229). `ThisWorkbook.Sheets("name")` and `(index)` are checked
     # against them, and only when project_sheet_changes says no code in the project

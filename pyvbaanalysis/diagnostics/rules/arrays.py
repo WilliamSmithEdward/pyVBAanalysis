@@ -318,6 +318,12 @@ _SCALAR_INDEXED_SKIPPED_LEADS = frozenset(
 )
 
 
+# The type each type-declaration character stands for.
+_CHARACTER_TYPES: Mapping[str, str] = {
+    "%": "integer", "&": "long", "^": "longlong", "@": "currency", "!": "single", "#": "double", "$": "string",
+}
+
+
 def _scalar_locals_indexed(
     source: str,
     span: Span,
@@ -334,9 +340,18 @@ def _scalar_locals_indexed(
     out: list[tuple[str, str, Span]] = []
     for i in range(len(toks) - 1):
         name = token_name(toks[i])
+        # `s$(1)` indexes s the same way (XLIDE issue #1752, measured in Excel 16.0).
+        suffix = (
+            1
+            if toks[i + 1].start == toks[i].end
+            and toks[i + 1].raw_text in _CHARACTER_TYPES
+            and _raw_at(toks, i + 2) == "("
+            and toks[i + 2].start == toks[i + 1].end
+            else 0
+        )
         if (
             not name
-            or toks[i + 1].raw_text != "("
+            or toks[i + 1 + suffix].raw_text != "("
             or _raw_at(toks, i - 1) in (".", "!")
             or name.lower() == proc.name.lower()
         ):
@@ -345,7 +360,13 @@ def _scalar_locals_indexed(
         normalized = (
             normalize_type(shape.as_type) if shape is not None and not shape.is_array and shape.as_type else None
         )
-        if not normalized or not is_known_scalar_type(normalized):
+        # A character that names another type is that error first, which
+        # type-suffix-mismatch reports.
+        if (
+            not normalized
+            or not is_known_scalar_type(normalized)
+            or (suffix and _CHARACTER_TYPES[toks[i + 1].raw_text] != normalized)
+        ):
             continue
         assert shape is not None and shape.as_type is not None
         out.append((name, shape.as_type, Span(span.start + toks[i].start, span.start + toks[i].end)))

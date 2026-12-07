@@ -5,6 +5,35 @@ All notable changes to pyVBAanalysis are recorded here. The format follows
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): a minor version
 per milestone.
 
+## 3.0.4 - 2026-12-07
+
+Sync the analyzer and evidence data to XLIDE 11.2.19 (commit b3f91bd). The
+oracle corpus grows from 17,975 to 20,931 cases; the catalogue stays at 227
+rules and 230 codes.
+
+* A name after a type where a type is named gets the VBE's error, and a type
+  the project or a referenced library declares is no missing reference.
+* Every constant a host's type library declares is a name, and an Access
+  module binds every Application member bare.
+* Access forms and reports: a control goes into a Control parameter, hidden
+  record-source fields are members, a report's Line, Circle, PSet, Scale and
+  Print take their own argument forms, and a host property that takes
+  arguments has them checked.
+* An expression with a part missing gets the VBE's error, in statements,
+  block lines, a Const's value, an array's bound and an Optional's default.
+* A call with a type-declaration character is a call: it is counted and
+  checked through the character, and a character naming another type than
+  the Function returns is `type-suffix-mismatch`.
+* A procedure header restated across `#If` arms is declared with its live
+  header's signature.
+* A bang access beside an operator is a member access, and an index into an
+  `Item` typed As Object is late bound.
+* The parentheses rules read each statement a one-line If carries, a one-line
+  If's Else ends a Print list, and a name declared in both `#If` arms and
+  never used is `unused-variable`.
+* `AnalyzeModuleOptions.project_name_mentions` is removed, as upstream removed
+  it; `analyze_module_options_for` no longer fills it.
+
 ## 3.0.3 - 2026-11-18
 
 Sync the analyzer and evidence data to XLIDE 11.2.11 (commit ec9c8a4). The

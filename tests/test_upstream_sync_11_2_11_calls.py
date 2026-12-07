@@ -593,14 +593,17 @@ _STDOLE_REFUSED_AS = {
     "for_gray": "undeclared-variable",
     "input_color": "undeclared-variable",
     "const_loadpicture": "undeclared-variable",
+    # Access's own Application.LoadPicture takes one argument (XLIDE 340ffcad).
+    "loadpicture_four": "argument-count",
+    "loadpicture_five": "argument-count",
+    "loadpicture_noarg": "argument-count",
 }
-# Refused by the VBE and not reported, as upstream has it: LoadPicture's
-# arguments are checked in a statement call only, and Access's own
-# Application.LoadPicture is not arity-checked.
+# Refused by the VBE and not reported, as upstream has it: stdole's LoadPicture
+# has its arguments checked in a statement call only. Access binds its own
+# Application.LoadPicture, which takes exactly one argument and is checked; a
+# Const's value may use it unreported.
 _STDOLE_KNOWN_QUIET: dict[str, tuple[str, ...] | None] = {
-    "loadpicture_five": None,
-    "loadpicture_four": ("access",),
-    "loadpicture_noarg": ("access",),
+    "loadpicture_five": ("excel", "word", "powerpoint"),
     "const_loadpicture": ("access",),
 }
 
@@ -668,7 +671,9 @@ def test_1665_a_hosts_own_loadpicture_keeps_its_arguments() -> None:
     opts = AnalyzeModuleOptions(host="vb6", module_name="Module1", module_kind=ModuleSymbolKind.STANDARD)
     found = analyze_module(_stdole_procedure('LoadPicture "", 0, 0, 1, 1'), opts)
     assert [d for d in found if d.code == "argument-count"] == []
-    assert _date_codes(_stdole_procedure('Set p = LoadPicture("", 1, 1, 0)'), "access") == []
+    # Access binds its own Application.LoadPicture, which takes one (XLIDE 340ffcad).
+    assert _date_codes(_stdole_procedure('Set p = LoadPicture("")'), "access") == []
+    assert _date_codes(_stdole_procedure('Set p = LoadPicture("", 1, 1, 0)'), "access") == ["argument-count"]
 
 
 @pytest.mark.parametrize("lines, expected", [
@@ -736,6 +741,14 @@ def test_1667_fixture_gets_the_vbe_message(raw: dict) -> None:
     assert match is not None
     vbe = match.group(1)
     messages = _argument_messages(raw["modules"], raw["host"])
+    # A Call with its arguments outside parentheses in a one-line If's branch is
+    # call-requires-parens, as it is on a line of its own (XLIDE issue #1726).
+    if "_branch_call_" in raw["id"]:
+        assert vbe == "Syntax error"
+        assert messages == []
+        found = _project_findings(raw["modules"], raw["host"], True)
+        assert [d.code for d in found if d.severity.value == "error"] == ["call-requires-parens"]
+        return
     assert len(messages) == 1
     if vbe.startswith("Wrong number of arguments"):
         assert messages[0].startswith("Wrong number of arguments to ")
@@ -776,9 +789,9 @@ def test_1667_a_continued_mid_statement_is_a_syntax_error() -> None:
 def test_1667_an_explicit_call_without_parentheses() -> None:
     assert _argument_messages(_short_procedure('Call MsgBox "hello"')) == []
     assert _argument_messages(_short_procedure('Call MsgBox  "hello"')) == []
-    branch_call = "The Call to 'MsgBox' gives its arguments outside parentheses. This is a VBE compile error: Syntax error."
-    assert _argument_messages(_short_procedure('If v Then Call MsgBox "hello"')) == [branch_call]
-    assert _argument_messages(_short_procedure('If v Then v = 1 Else Call MsgBox "hello"')) == [branch_call]
+    # In a one-line If's branch it is call-requires-parens's too (XLIDE issue #1726).
+    assert _argument_messages(_short_procedure('If v Then Call MsgBox "hello"')) == []
+    assert _argument_messages(_short_procedure('If v Then v = 1 Else Call MsgBox "hello"')) == []
     found = _project_findings(_short_procedure('Call MsgBox "hello"'))
     assert [d.code for d in found if d.severity.value == "error"] == ["call-requires-parens"]
 

@@ -345,7 +345,17 @@ def _check_context_statement(
     first = toks[0]
     w0 = token_text(first)
 
-    if w0 == "if" and not any(token_text(t) == "then" for t in toks):
+    # `If n = 1 GoTo Done` needs no Then, with an Else after it or without (XLIDE
+    # issue #1732, measured in Excel, Word, PowerPoint and Access 16.0). `If n = 1
+    # GoSub Done` and a GoTo with no label are Syntax errors.
+    jumps = any(
+        1 < i < len(toks) - 1
+        and t.kind is TokenKind.KEYWORD
+        and token_text(t) == "goto"
+        and token_text(toks[i - 1]) != "error"
+        for i, t in enumerate(toks)
+    )
+    if w0 == "if" and not jumps and not any(token_text(t) == "then" for t in toks):
         push("ifMissingThen", "If statement is missing 'Then'.", absolute_span(stmt.span, first))
 
     if w0 == "case" and ctx.select_depth == 0:

@@ -105,6 +105,9 @@ LITERAL_KEYWORDS: dict[str, LiteralKind] = {
 # Type-declaration characters that are never binary operators (safe as suffix).
 UNAMBIGUOUS_SUFFIXES: frozenset[str] = frozenset({"$", "%", "@"})
 
+# Type-declaration characters that are also operators, a suffix only before an adjacent `(`.
+OPERATOR_SUFFIXES: frozenset[str] = frozenset({"&", "!", "#", "^"})
+
 # Binding power of the Not prefix (MS-VBAL 5.6.6): below the comparison operators
 # but above And, so `Not a = b` is `Not (a = b)` while `Not a And b` is
 # `(Not a) And b`.
@@ -622,13 +625,23 @@ class _ExpressionParser:
         node = IdentifierExpr(span=Span(token.start, token.end), name=name)
         # Capture an immediately-adjacent unambiguous type-declaration character
         # ($/%/@). &/!/#/^ are left to the operator layer to avoid misreading a
-        # concatenation, bang, date, or exponent.
+        # concatenation, bang, date, or exponent, unless an adjacent `(` follows:
+        # the VBE reads `F#(1, 2)`, `a&(b)` and `x^(2)` as the name with its
+        # character (XLIDE issue #1752, measured in Excel 16.0).
         suffix = self._peek()
+        open_ = self._peek_at(1)
         if (
             suffix is not None
-            and suffix.kind is TokenKind.UNKNOWN
-            and suffix.raw_text in UNAMBIGUOUS_SUFFIXES
             and suffix.start == token.end
+            and (
+                (suffix.kind is TokenKind.UNKNOWN and suffix.raw_text in UNAMBIGUOUS_SUFFIXES)
+                or (
+                    suffix.raw_text in OPERATOR_SUFFIXES
+                    and open_ is not None
+                    and open_.raw_text == "("
+                    and open_.start == suffix.end
+                )
+            )
         ):
             self._next()
             node.type_suffix = suffix.raw_text

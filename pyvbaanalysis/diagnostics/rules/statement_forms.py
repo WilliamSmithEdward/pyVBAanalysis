@@ -64,6 +64,7 @@ from ..walker import (
 )
 # Upstream exports these from assignments.ts for this rule (XLIDE #1666).
 from .assignments import _late_bound_receiver, _member_assignment_target
+from .expressions import is_parenless_argument_start
 
 def _untyped_assignment_target(
     source: str,
@@ -129,6 +130,9 @@ def _element_assignment_target(toks: Sequence[VbaToken], first: int) -> str | No
 
 
 _SCALAR_OPERATORS = frozenset({"=", "<", ">", "<=", ">=", "<>", "+", "-", "*", "/", "\\", "&", "^"})
+
+# The type-declaration characters, which the lexer gives as a token of their own.
+_TYPE_DECLARATION_CHARACTERS = frozenset({"%", "&", "^", "@", "!", "#", "$"})
 
 # Excel's Sheets and Worksheets, whose default member is typed Object (issue #369).
 _SHEETS_TYPES = frozenset({"excel.sheets", "excel.worksheets"})
@@ -445,13 +449,26 @@ def _check_procedure(
                     token_name(_at(toks, i - 2)) if _raw_at(toks, i - 1) == "." else None
                 )
                 qualifier = qualifier_raw.lower() if qualifier_raw is not None else None
+                # `F#(1, 2)` calls F: the type-declaration character stands between
+                # the name and its arguments (XLIDE issue #1752).
+                suffixed_call = (
+                    (_raw_at(toks, i + 1) or "") in _TYPE_DECLARATION_CHARACTERS
+                    and toks[i + 1].start == toks[i].end
+                    and _raw_at(toks, i + 2) == "("
+                )
                 if (
                     name
                     and bare_lower is not None
                     and home
                     and target is not None
                     and i > eq
+                    and not suffixed_call
                     and (_raw_at(toks, i + 1) or "") not in ("(", ".", "!", ":=")
+                    # `n = Twice 3` gives its argument outside parentheses, a Syntax
+                    # error that expression-call-requires-parens reports (XLIDE #1726).
+                    and not (
+                        is_parenless_argument_start(_at(toks, i + 1)) and toks[i + 1].start > toks[i].end
+                    )
                     and (
                         _raw_at(toks, i - 1) != "."
                         or (qualifier == home and _raw_at(toks, i - 3) != ".")
@@ -472,6 +489,7 @@ def _check_procedure(
                 if (
                     not name
                     or _raw_at(toks, i - 1) == "."
+                    or _raw_at(toks, i - 1) == "!"
                     or _raw_at(toks, i + 1) == ":="
                     or i == eq - 1
                 ):
@@ -550,7 +568,9 @@ def _check_procedure(
                             at(i),
                         )
                         continue
-                if _raw_at(toks, i + 1) != "(" and _raw_at(toks, i + 1) != "." and indexed(lower):
+                # `"x" & rst!Field1` reads a Field, not the Recordset (XLIDE issue #1743).
+                member_after = _raw_at(toks, i + 1) in ("(", ".", "!")
+                if not member_after and indexed(lower):
                     type_name = env[lower]
                     # A Collection's is builtin-arguments' (issue #242).
                     if value_call and normalize_type(type_name) != "collection":
@@ -595,7 +615,7 @@ def _check_procedure(
                     cast(
                         "_HoldingDefault | None", object_holding_default(env.get(lower), member_ctx)
                     )
-                    if _raw_at(toks, i + 1) != "(" and _raw_at(toks, i + 1) != "." and lower in env
+                    if not member_after and lower in env
                     else None
                 )
                 if holding:

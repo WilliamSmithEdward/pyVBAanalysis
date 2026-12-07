@@ -181,10 +181,32 @@ class _ConditionalActivityEvent:
 class ConditionalActivityTracker:
     """Per-span activity lookup over one forward directive sweep (binary search)."""
 
-    __slots__ = ("_events",)
+    __slots__ = ("_events", "_procedure_activity")
 
-    def __init__(self, events: list[_ConditionalActivityEvent]) -> None:
+    def __init__(self, events: list[_ConditionalActivityEvent], module: ModuleNode | None = None) -> None:
         self._events = events
+        # A procedure whose header is restated in each arm of an `#If` starts at
+        # its first header, but a build compiles it whenever any header is live,
+        # with that header's signature (XLIDE issue #1751). Its whole span takes
+        # the activity of the first header that is not inactive.
+        self._procedure_activity: dict[tuple[int, int], ConditionalActivity] = {}
+        for member in module.members if module is not None else ():
+            if (
+                not isinstance(member, ProcedureNode)
+                or not member.alternative_headers
+                or self._activity_at(member.span) is not ConditionalActivity.INACTIVE
+            ):
+                continue
+            live = next(
+                (
+                    header
+                    for header in member.alternative_headers
+                    if self._activity_at(header.span) is not ConditionalActivity.INACTIVE
+                ),
+                None,
+            )
+            if live is not None:
+                self._procedure_activity[(member.span.start, member.span.end)] = self._activity_at(live.span)
 
     def _event_for_span(self, span: Span) -> _ConditionalActivityEvent | None:
         # Directives starting at or after the queried offset are not applied.
@@ -198,9 +220,16 @@ class ConditionalActivityTracker:
                 hi = mid - 1
         return self._events[lo] if lo >= 0 else None
 
-    def activity_for_span(self, span: Span) -> ConditionalActivity:
+    def _activity_at(self, span: Span) -> ConditionalActivity:
         event = self._event_for_span(span)
         return event.activity if event is not None else ConditionalActivity.ACTIVE
+
+    def activity_for_span(self, span: Span) -> ConditionalActivity:
+        if self._procedure_activity:
+            procedure = self._procedure_activity.get((span.start, span.end))
+            if procedure is not None:
+                return procedure
+        return self._activity_at(span)
 
     def is_inactive(self, span: Span) -> bool:
         return self.activity_for_span(span) is ConditionalActivity.INACTIVE
@@ -251,7 +280,7 @@ def create_conditional_activity_tracker(
         return None
     effective_env = _effective_environment(env)
     events = _collect_conditional_activity_events(module, effective_env)
-    return ConditionalActivityTracker(events)
+    return ConditionalActivityTracker(events, module)
 
 
 def _collect_conditional_activity_events(

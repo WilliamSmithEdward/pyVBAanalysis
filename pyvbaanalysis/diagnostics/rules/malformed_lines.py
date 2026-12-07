@@ -61,6 +61,7 @@ from ...lexer.tokenize import tokenize_cached
 from ...parser.nodes import EnumNode, ModuleNode, ProcedureNode, Span, VariableGroupNode
 from ...parser.parser_state import is_then_or_else_keyword_at
 from ..context import PushFn
+from ..drawing_forms import drawing_forms
 from ..walker import (
     active_module_members,
     bare_assignment_target,
@@ -227,6 +228,12 @@ def check_malformed_lines(
             _check_declaration_keywords(source, member, push)
         elif isinstance(member, EnumNode):
             _check_enum_lines(source, member, activity, push)
+
+    # A drawing method's special form the VBE refuses: `Me.Line (0, 0)`,
+    # `Me.Circle 100, 50`, `.Line` in a With block (drawing_forms.py).
+    for form in drawing_forms(source).values():
+        if form.refused and active(form.statement) and place(form.statement.start) == "procedure":
+            push("malformedStatement", form.refused, form.statement)
 
 
 def _inside_member(members: Sequence[_HasSpan], offset: int) -> bool:
@@ -867,6 +874,11 @@ def _check_value_keywords(
         if raw == ")":
             depth -= 1
             continue
+        # A one-line If's Else ends the Print list or the value before it, and a
+        # statement follows: `If x Then Debug.Print 1 Else Set c = Nothing`
+        # compiles (XLIDE #1729, measured in Excel, Word, PowerPoint and Access 16.0).
+        if depth == 0 and i >= value_from >= 0 and tok.kind is TokenKind.KEYWORD and token_text(tok) == "else":
+            return
         if tok.kind is not TokenKind.KEYWORD or token_text(tok) not in _STATEMENT_KEYWORDS:
             continue
         if depth == 0 and (value_from < 0 or i < value_from):

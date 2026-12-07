@@ -24,6 +24,7 @@ from ..parser.nodes import (
     EventNode,
     ModuleNode,
     ParameterNode,
+    ProcedureHeader,
     ProcedureNode,
     ProcKind,
     Span,
@@ -177,19 +178,20 @@ def _build_procedure(
     activity: ConditionalActivityTracker | None,
 ) -> VbaSymbol:
     children: list[VbaSymbol] = []
+    header = _live_procedure_header(proc, activity)
     symbol = VbaSymbol(
         name=proc.name,
         kind=_PROC_SYMBOL_KIND[proc.proc_kind],
-        name_span=proc.name_span or proc.span,
+        name_span=header.name_span or proc.span,
         full_span=proc.span,
         module_name=module_name,
-        visibility=_proc_visibility(proc.modifiers),
-        as_type=proc.return_type,
-        is_array=_procedure_return_is_array(proc.return_type),
+        visibility=_proc_visibility(header.modifiers),
+        as_type=header.return_type,
+        is_array=_procedure_return_is_array(header.return_type),
         attributes=[_symbol_attribute(a) for a in proc.attributes] if proc.attributes else None,
         children=children,
     )
-    for param in proc.params:
+    for param in header.params:
         param_symbol = _build_parameter_symbol(param, module_name, proc.name)
         children.append(param_symbol)
         flat.append(param_symbol)
@@ -199,6 +201,20 @@ def _build_procedure(
         children.append(local)
         flat.append(local)
     return symbol
+
+
+def _live_procedure_header(
+    proc: ProcedureNode, activity: ConditionalActivityTracker | None
+) -> ProcedureNode | ProcedureHeader:
+    """The header a build compiles: the first, unless it sits in an inactive
+    `#If` arm and the procedure restates it in a live one (XLIDE issue #1751)."""
+    if (
+        activity is None
+        or not proc.alternative_headers
+        or not activity.is_inactive(proc.name_span or Span(proc.span.start, proc.span.start))
+    ):
+        return proc
+    return next((header for header in proc.alternative_headers if not activity.is_inactive(header.span)), proc)
 
 
 def _build_declare(declare: DeclareNode, module_name: str, flat: list[VbaSymbol]) -> VbaSymbol:

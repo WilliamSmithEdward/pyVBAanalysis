@@ -676,7 +676,11 @@ def object_assignment_incompatibility_reason(
         if project is not None and any(name.lower() == "collection" for name in project.implements):
             return None
         return f"This object type is not compatible with {expected.display}."
-    if actual_object.kind == "host" and _HOST_VALUES_ALSO_OF_TYPE.get(actual_object.key) == expected.key:
+    if (
+        actual_object.kind == "host"
+        and expected.kind == "host"
+        and _host_value_can_be_of_type(actual_object.key, expected.key)
+    ):
         return None
     # A document module is the host's own object: the workbook ThisWorkbook
     # names is a Workbook, so `Set a = ActiveWorkbook` into `a As ThisWorkbook`
@@ -879,6 +883,33 @@ _HOST_VALUES_ALSO_OF_TYPE: dict[str, str] = {
     "excel.charts": "excel.sheets",
     "excel.worksheets": "excel.sheets",
 }
+
+# Every Access control is a Control (XLIDE issue #1750). Measured on Access 16.0 by
+# QueryInterface, the call VBA's Set makes: a control Access created of each of
+# these types, on a form or a report, answered for Control's interface, and only a
+# ListBox answered for ListBox's. A form, a report and a section did not. An
+# EmptyCell cannot be created through CreateControl, so it was not measured.
+_ACCESS_CONTROL_CLASSES: frozenset[str] = frozenset(
+    f"access.{name}"
+    for name in (
+        "label", "rectangle", "line", "image", "commandbutton", "optionbutton", "checkbox",
+        "optiongroup", "boundobjectframe", "textbox", "listbox", "combobox", "subform",
+        "subreport", "objectframe", "pagebreak", "customcontrol", "togglebutton", "tabcontrol",
+        "attachment", "webbrowsercontrol", "navigationcontrol", "navigationbutton", "chart",
+        "edge", "page",
+    )
+)  # fmt: skip
+
+
+def _host_value_can_be_of_type(actual: str, expected: str) -> bool:
+    """Whether a value of one host class can be Set into a variable of another. A
+    control goes into a Control, and a Control back into a control class: that runs
+    when the Control holds a control of that class, which only the run knows."""
+    return (
+        _HOST_VALUES_ALSO_OF_TYPE.get(actual) == expected
+        or (expected == "access.control" and actual in _ACCESS_CONTROL_CLASSES)
+        or (actual == "access.control" and expected in _ACCESS_CONTROL_CLASSES)
+    )
 
 
 def _is_implemented_by_any_project_class(

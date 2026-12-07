@@ -131,9 +131,17 @@ def check_unused_declarations(
     # the whole module, each procedure's locals see its own span. Reference kinds
     # are then classified in one walk as well, so the cost stays linear in module
     # size however many procedures it has.
-    scopes: list[tuple[int, int, list[_TrackedDeclaration]]] = []
+    # The fourth field, sites: where the scope's names are declared, in every arm
+    # of an #If. A name declared in both arms and never used is unused, and the arm
+    # that does not compile is no assignment to it (XLIDE issue #1726).
+    scopes: list[tuple[int, int, list[_TrackedDeclaration], set[int]]] = []
+
+    def sites_of(groups: Sequence[VariableGroupNode]) -> set[int]:
+        return {decl.name_span.start for group in groups for decl in group.declarations if decl.name_span is not None}
+
     if module_level:
-        scopes.append((0, len(source), module_level))
+        groups = [member for member in active_module_members(mod, None) if isinstance(member, VariableGroupNode)]
+        scopes.append((0, len(source), module_level, sites_of(groups)))
     for proc in procedures:
         locals_: list[_TrackedDeclaration] = []
 
@@ -145,7 +153,9 @@ def check_unused_declarations(
 
         for_each_variable_group(proc.body, track, activity)
         if locals_:
-            scopes.append((proc.span.start, proc.span.end, locals_))
+            proc_groups: list[VariableGroupNode] = []
+            for_each_variable_group(proc.body, proc_groups.append)
+            scopes.append((proc.span.start, proc.span.end, locals_, sites_of(proc_groups)))
     if not scopes:
         return
 
@@ -154,17 +164,17 @@ def check_unused_declarations(
             tokens,
             start,
             end,
-            {decl.name_span.start for decl in declarations},
+            sites,
             {decl.lower for decl in declarations},
         )
-        for start, end, declarations in scopes
+        for start, end, declarations, sites in scopes
     ]
     all_offsets = [
         ref.offset for references in references_by_scope for refs in references.values() for ref in refs
     ]
     kinds = classify_reference_kinds(source, all_offsets)
 
-    for (_start, _end, declarations), references in zip(scopes, references_by_scope):
+    for (_start, _end, declarations, _sites), references in zip(scopes, references_by_scope):
         for tracked in declarations:
             own = references.get(tracked.lower, [])
             if tracked.scope == "module":

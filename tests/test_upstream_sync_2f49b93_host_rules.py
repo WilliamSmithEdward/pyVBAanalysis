@@ -207,7 +207,6 @@ def test_form_controls_the_designer_lists() -> None:
             ImplicitMember("L1", "MSForms.ListBox", list_starts_empty=True),
             ImplicitMember("Mp", "MSForms.MultiPage", pages=("Page1", "Page2")),
         ],
-        project_name_mentions={"l1": 1, "mp": 1},
     )
     assert _found(source, "host-property-value-out-of-range", opts) == []
     assert _found(source, "runtime-argument-value", opts) == []

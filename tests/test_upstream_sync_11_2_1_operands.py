@@ -251,10 +251,10 @@ def test_statement_operand_positions_refuse_an_array(case_id: str) -> None:
 @pytest.mark.parametrize(
     "case_id", _ids1415("g6_inline_else_dangling_plus", "h_trailing_plus", "h_inline_trailing_plus")
 )
-def test_value_ending_at_an_operator_stays_quiet_while_typed(case_id: str) -> None:
-    case = _case(case_id)
-    assert case["expected"] == "rejected"
-    assert "invalid-expression-syntax" not in _codes_of(_errors_for(case, _UNSET))
+def test_value_ending_at_an_operator_is_a_syntax_error(case_id: str) -> None:
+    # A value ending at `+` is a Syntax error as one ending at `*` is, and is
+    # reported the same (XLIDE issue #1732).
+    _expect_only(case_id, "rejected", ["invalid-expression-syntax"])
 
 
 def _non_scalar(source: str) -> int:

@@ -15,11 +15,22 @@ from __future__ import annotations
 from ..setter_assignment import source_setter_assignment
 from ...types.type_inference import procedure_symbol_for
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 
-from ...completion.member_access import MemberCompletionContext, resolve_exact_member_completion
-from ...host.host_model import HostObjectModel, application_member_names, resolve_host_global_member
+from ...completion.member_access import (
+    MemberCompletionContext,
+    MemberCompletionEntry,
+    resolve_exact_member_completion,
+)
+from ...host.host_model import (
+    HostObjectModel,
+    application_member_names,
+    get_host_members,
+    resolve_host_global_member,
+)
+from ...host.host_property_arguments import HOST_PROPERTY_ARGUMENTS
 from ...host.stdole_library import STDOLE_FUNCTION_SIGNATURES, STDOLE_MEASURED_HOSTS
 from ...lexer.keyword_table import is_reserved_identifier
 from ...lexer.token_helpers import split_top_level_token_groups
@@ -38,6 +49,7 @@ from ..call_extraction import (
     validate_arity,
 )
 from ..callable_signatures import (
+    BoundMemberCall,
     SourceNameScope,
     bare_callable_source_shadowed,
     callable_type_signatures_for,
@@ -52,6 +64,7 @@ from ..callable_signatures import (
     unique_project_type_signatures,
 )
 from ..context import PushFn, statement_tokens
+from ..drawing_forms import drawing_forms
 from ..model import VbaDiagnosticData
 from ..walker import (
     ProcedureStatementVisitor,
@@ -129,7 +142,7 @@ def check_argument_count(
                     continue
                 if _call_target_span_key(
                     member_call.call
-                ) in project_qualified_call_spans or _takes_print_list(member_call.signature):
+                ) in project_qualified_call_spans or _takes_own_form(source, member_call):
                     continue
                 validate_arity(source, member_call.signature, member_call.call, push)
             # A single-line If is one statement, so a CALL STATEMENT it carries,
@@ -157,7 +170,7 @@ def check_argument_count(
                         continue
                     if _call_target_span_key(
                         member_call.call
-                    ) in project_qualified_call_spans or _takes_print_list(member_call.signature):
+                    ) in project_qualified_call_spans or _takes_own_form(source, member_call):
                         continue
                     validate_arity(source, member_call.signature, member_call.call, push)
 
@@ -180,8 +193,42 @@ _INDEXED_GLOBALS: dict[str, str] = {
     "range": "Range(Cell1, [Cell2])",
 }
 
+# After a statement's first name, these make it something other than a call: an
+# assignment, a label, a member.
+_NOT_A_CALL_AFTER: frozenset[str] = frozenset({"=", ":=", ":", ".", "!"})
+
+_VALUE_OPERATORS: tuple[str, ...] = (
+    "+", "-", "*", "/", "\\", "&", "^", "=", "<", ">", "<=", ">=", "<>",
+    "and", "or", "xor", "eqv", "imp", "mod",
+)  # fmt: skip
+
+# What a value follows, and what follows a value that takes no argument list.
+_VALUE_BEFORE: frozenset[str] = frozenset({*_VALUE_OPERATORS, "(", ",", "not"})
+_VALUE_AFTER: frozenset[str] = frozenset(
+    {*_VALUE_OPERATORS, ")", ",", ";", "then", "to", "step", "else", "is", "like"}
+)
+
+_LABEL_COLON_RE = re.compile(r"[ \t]*:")
+
+
+def _module_object_binds(lower: str, ctx: MemberCompletionContext) -> bool:
+    """Whether the module's own object answers the name before the app object does:
+    a document's member. Upstream also asks the context's implicitMembers (a form's
+    controls); the diagnostic member context sets none upstream either, and the
+    port's context has no such field."""
+    return ctx.me_type is not None and any(
+        one["name"].lower() == lower for one in get_host_members(ctx.me_type, ctx.model)
+    )
+
+
 _SCALAR_TYPES: frozenset[str] = frozenset(
     {"long", "integer", "byte", "double", "single", "currency", "boolean", "longlong"}
+)
+
+# The names of the host properties that take arguments, so no other member is
+# resolved for them.
+_ARGUMENT_PROPERTY_NAMES: frozenset[str] = frozenset(
+    key[key.rfind(".") + 1 :] for key in HOST_PROPERTY_ARGUMENTS
 )
 
 
@@ -253,7 +300,55 @@ def _check_unmodelled_arity(
             if slots is not None:
                 validate(_COLLECTION_SIGNATURES[lower], name, i, slots)
             continue
-        if raw_at(i + 1) != "(":
+        next_raw = raw_at(i + 1)
+        next_lower = next_raw.lower() if next_raw is not None else None
+        if next_lower != "(":
+            # `Echo`, `SetOption "a"`, `v = DLookup`: a bare app-object method
+            # written without parentheses takes its arguments all the same
+            # (XLIDE issue #1735, measured in Excel, Word and Access 16.0).
+            # `l.Selected` leaves out the row its library requires: Argument not
+            # optional (measured in Excel, Word, PowerPoint and Access 16.0).
+            if member and next_lower not in (".", "!") and lower in _ARGUMENT_PROPERTY_NAMES:
+                required_signature = _host_property_signature(
+                    resolve_exact_member_completion(source, name, span.start + tok.end, member_ctx)
+                )
+                if required_signature:
+                    validate(required_signature, name, i, [])
+            if (
+                member
+                or raw_at(i - 1) == "!"
+                or bare_callable_source_shadowed(name, source_names)
+                or runtime_callable_source_shadowed(name, source_names)
+                or lower in env
+            ):
+                continue
+            bare_global = resolve_host_global_member(name, member_ctx.model)
+            bare_signature = (
+                bare_global.get("signature")
+                if bare_global is not None and bare_global.get("kind") == "method"
+                else None
+            )
+            if not bare_signature or _module_object_binds(lower, member_ctx):
+                continue
+            prev_raw = raw_at(i - 1)
+            prev = prev_raw.lower() if prev_raw is not None else None
+            # `Echo:` is a label, and its colon ends the statement's tokens.
+            label = _LABEL_COLON_RE.match(source, span.start + tok.end, span.start + tok.end + 40) is not None
+            if i == 0 and not label and not (next_lower is not None and next_lower in _NOT_A_CALL_AFTER):
+                validate(
+                    bare_signature,
+                    name,
+                    i,
+                    split_top_level_token_groups(toks, i + 1, ",", len(toks)) if i + 1 < len(toks) else [],
+                )
+            elif (
+                next_lower is None
+                if i == 1 and prev == "call"
+                else prev is not None
+                and prev in _VALUE_BEFORE
+                and (next_lower is None or next_lower in _VALUE_AFTER)
+            ):
+                validate(bare_signature, name, i, [])
             continue
         # `Evaluate()`, `Union(r)`, `Cells(1, 1, 1)`: a bare Excel Global member.
         if (
@@ -272,25 +367,40 @@ def _check_unmodelled_arity(
             if signature and global_slots is not None:
                 validate(signature, name, i, global_slots)
             continue
-        # `Sheets.Count(1)`: a host property that holds a number takes no argument.
+        # `Sheets.Count(1)`: a host property that holds a number takes no
+        # argument, unless its library gives it some. `l.Selected(0)` compiles,
+        # and `l.Selected(0, 1)` is Wrong number of arguments.
         if member:
-            resolved = resolve_exact_member_completion(source, name, span.start + tok.end, member_ctx)
-            declared = resolved.declared_type if resolved is not None else None
-            value_type = normalize_type(
-                declared if declared is not None else resolved.returns if resolved is not None else None
+            property_signature = _host_property_signature(
+                resolve_exact_member_completion(source, name, span.start + tok.end, member_ctx)
             )
             member_slots = arguments_at(i + 1)
-            if (
-                resolved is not None
-                and resolved.kind == "property"
-                and not resolved.signature
-                and resolved.definitions is None
-                and resolved.let_accessor is None
-                and value_type
-                and value_type in _SCALAR_TYPES
-                and member_slots
-            ):
-                validate(f"{resolved.name}()", name, i, member_slots)
+            if property_signature and member_slots:
+                validate(property_signature, name, i, member_slots)
+
+
+def _host_property_signature(resolved: MemberCompletionEntry | None) -> str | None:
+    """What a host property that holds a number takes: the arguments its library
+    gives it, `Selected(lRow As Long) As Long` on a ListBox, and otherwise none.
+    The models list every property with no parameters."""
+    if (
+        resolved is None
+        or resolved.kind != "property"
+        or resolved.signature
+        or resolved.definitions is not None
+        or resolved.let_accessor is not None
+    ):
+        return None
+    value_type = normalize_type(resolved.declared_type if resolved.declared_type is not None else resolved.returns)
+    if not value_type or value_type not in _SCALAR_TYPES:
+        return None
+    return HOST_PROPERTY_ARGUMENTS.get(f"{resolved.owner}.{resolved.name}".lower()) or f"{resolved.name}()"
+
+
+def _takes_own_form(source: str, member_call: BoundMemberCall) -> bool:
+    """A drawing method called in its special form, `Me.Line (0, 0)-(1, 1), , B`,
+    which is no argument list (drawing_forms.py), or a Print list."""
+    return _takes_print_list(member_call.signature) or member_call.call.name_span.start in drawing_forms(source)
 
 
 def _takes_print_list(signature: CallableTypeSignature) -> bool:

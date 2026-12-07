@@ -57,6 +57,7 @@ from .nodes import (
     ParameterNode,
     ParseDiagnostic,
     ParseSeverity,
+    ProcedureHeader,
     ProcedureNode,
     ProcKind,
     SelectBlockNode,
@@ -802,9 +803,8 @@ class _Parser:
 
     # -- Procedures --------------------------------------------------------
 
-    def _parse_procedure(self) -> ProcedureNode:
-        head = self._cursor.next()
-        assert head is not None
+    def _parse_procedure_header(self, head: LogicalStatement) -> tuple[ProcKind, str, ProcedureHeader]:
+        """A procedure's header line: its kind, its name and the signature it declares."""
         tokens = code_tokens(head)
         mod_index = self._leading_modifier_count(tokens)
         modifiers = [self._canonical(t) for t in tokens[0:mod_index]]
@@ -832,7 +832,6 @@ class _Parser:
         declared_name = self._parse_declared_name(
             tokens, i, proc_kind is ProcKind.FUNCTION or proc_kind is ProcKind.PROPERTY_GET
         )
-        name = declared_name.name
         i = declared_name.next_index
 
         params: list[ParameterNode] = []
@@ -849,6 +848,26 @@ class _Parser:
             return_type = self._capture_type(tokens, after_paren + 1)
         else:
             return_type = type_name_for_declaration_suffix(declared_name.type_suffix)
+        return (
+            proc_kind,
+            declared_name.name,
+            ProcedureHeader(
+                span=Span(head.start, head.end),
+                name_span=declared_name.name_span,
+                type_suffix=declared_name.type_suffix,
+                type_suffix_span=declared_name.type_suffix_span,
+                has_as_clause=has_as_clause,
+                modifiers=modifiers,
+                params=params,
+                return_type=return_type,
+            ),
+        )
+
+    def _parse_procedure(self) -> ProcedureNode:
+        head = self._cursor.next()
+        assert head is not None
+        proc_kind, name, header = self._parse_procedure_header(head)
+        alternative_headers: list[ProcedureHeader] = []
 
         expected = self._proc_closer(proc_kind)
         self._open_stack.append(expected)
@@ -906,7 +925,9 @@ class _Parser:
             # Recovery: a new module-level construct means the End was forgotten.
             if self._is_module_level_starter(stmt):
                 if saw_conditional_directive and self._is_alternative_procedure_header(stmt, proc_kind, name):
-                    self._cursor.next()
+                    alternative = self._cursor.next()
+                    assert alternative is not None
+                    alternative_headers.append(self._parse_procedure_header(alternative)[2])
                     continue
                 break
             item = self._parse_body_item(stmt)
@@ -935,15 +956,16 @@ class _Parser:
             proc_kind=proc_kind,
             name=name,
             closed=closed,
-            name_span=declared_name.name_span,
-            type_suffix=declared_name.type_suffix,
-            type_suffix_span=declared_name.type_suffix_span,
-            has_as_clause=has_as_clause,
-            modifiers=modifiers,
-            params=params,
-            return_type=return_type,
+            name_span=header.name_span,
+            type_suffix=header.type_suffix,
+            type_suffix_span=header.type_suffix_span,
+            has_as_clause=header.has_as_clause,
+            modifiers=header.modifiers,
+            params=header.params,
+            return_type=header.return_type,
             attributes=attributes if len(attributes) > 0 else None,
             body=body,
+            alternative_headers=alternative_headers if len(alternative_headers) > 0 else None,
         )
 
     @staticmethod

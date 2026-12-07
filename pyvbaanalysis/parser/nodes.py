@@ -688,6 +688,27 @@ class ProcedureNode(Node):
     # Exported member metadata lines such as Attribute Value.VB_UserMemId = 0.
     attributes: list[AttributeNode] | None = None
     body: list[BodyNode] = field(default_factory=list)
+    # The header restated in another arm of an `#If` around it, in source order:
+    # `#If X Then` / `Function F() As Long` / `#Else` / `Function F() As Integer`
+    # / `#End If`, then one body (XLIDE issue #1751). The node's own fields are
+    # the first header's. Which header a build compiles is the constants' choice,
+    # so the parser keeps them all.
+    alternative_headers: list[ProcedureHeader] | None = None
+
+
+@dataclass(slots=True)
+class ProcedureHeader:
+    """One restated header of a procedure, as ProcedureNode.alternative_headers
+    keeps it."""
+
+    span: Span
+    name_span: Span | None = None
+    type_suffix: str | None = None
+    type_suffix_span: Span | None = None
+    has_as_clause: bool | None = None
+    modifiers: list[str] = field(default_factory=list)
+    params: list[ParameterNode] = field(default_factory=list)
+    return_type: str | None = None
 
 
 @dataclass(slots=True)

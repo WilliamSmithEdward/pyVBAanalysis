@@ -569,7 +569,8 @@ def _host_default_reads(
         name = token_name(toks[i])
         lower = name.lower() if name is not None else None
         declared = typed.get(lower) if lower else None
-        if not declared or i == eq - 1 or _raw(toks, i - 1) == "." or _raw(toks, i + 1) == ".":
+        # `nm!Total` is a member access, `nm.Item("Total")` (XLIDE issue #1743).
+        if not declared or i == eq - 1 or _raw(toks, i - 1) in (".", "!") or _raw(toks, i + 1) in (".", "!"):
             continue
         assert lower is not None
         # An Object is read as what it holds, late.
@@ -888,8 +889,9 @@ def _value_reads(
 ) -> list[_ValueRead]:
     """The names a statement reads as a value: the whole value of a Let
     (`s = c`), an item Debug.Print prints (`Debug.Print "a"; c`), and an operand
-    of a scalar operator (`c & "x"`). A name followed by `(` or `.`, or after a
-    `.`, is a call or a member access, not the object's own value."""
+    of a scalar operator (`c & "x"`). A name followed by `(`, `.` or `!`, or after
+    a `.` or `!`, is a call or a member access, not the object's own value: `"x" &
+    rst!Field1` reads a Field (XLIDE issue #1743)."""
     toks = statement_tokens(source, span)
     first = first_executable_token_index(toks)
     head = token_text(_at(toks, first))
@@ -900,9 +902,8 @@ def _value_reads(
     def plain_name(i: int) -> bool:
         return (
             token_name(_at(toks, i)) is not None
-            and _raw(toks, i - 1) != "."
-            and _raw(toks, i + 1) != "("
-            and _raw(toks, i + 1) != "."
+            and _raw(toks, i - 1) not in (".", "!")
+            and _raw(toks, i + 1) not in ("(", ".", "!")
         )
 
     target = bare_assignment_target(source, span)

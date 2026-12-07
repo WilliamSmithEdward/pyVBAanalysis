@@ -105,7 +105,6 @@ def analyze_module_options_for(
         project_runnable_procedures=index.runnable_procedure_names(),
         project_module_names=frozenset(name.lower() for name in index.module_names()),
         project_written_names=index.written_names(),
-        project_name_mentions=index.name_mentions(),
         project_sheet_changes=index.sheet_changes(),
         project_opened_file_numbers=index.opened_file_numbers(),
         # A UserForm's controls are members its own text never declares. The index

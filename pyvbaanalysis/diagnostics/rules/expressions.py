@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Container, Mapping, Sequence
+from collections.abc import Callable, Container, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
@@ -90,6 +90,7 @@ from ..callable_signatures import (
     source_name_scope_for,
 )
 from ..argument_inference import nonnumeric_string_arithmetic_operand
+from ..block_headers import block_header_statements
 from ..condition_value import ConditionFacts, condition_value
 from ..const_expr import (
     collect_module_literal_integer_constants,
@@ -97,6 +98,7 @@ from ..const_expr import (
 )
 from ...runtime.vba_value_results import TYPEOF_KEYWORD_OPERANDS
 from ..context import PushFn, statement_tokens
+from ..drawing_forms import drawing_form_at
 from ..function_results import FunctionResult, function_integer_result, known_function_results
 from ..known_locals import KnownLocalValue
 from ..loop_counters import StatementCounters, check_each_counter_pass, loop_counters_at
@@ -111,6 +113,7 @@ from ..walker import (
     block_footer_line_span,
     block_header_line_span,
     first_executable_token_index,
+    is_inactive_node,
     raw_expression_tokens,
     statement_and_branch_spans,
     token_name,
@@ -1689,8 +1692,10 @@ def check_call_parens(
     def factory(member: ProcedureNode) -> Callable[[LeafStatementNode], None] | None:
         source_names = source_name_scope_for(symbols, member, project_visible_symbols)
 
-        def visitor(stmt: LeafStatementNode) -> None:
-            invalid_target = _invalid_explicit_call_target(source, stmt.span, module_signatures, source_names)
+        # A one-line If is one statement that carries others: each is a call
+        # statement of its own (XLIDE issue #1726).
+        def check(stmt_span: Span) -> None:
+            invalid_target = _invalid_explicit_call_target(source, stmt_span, module_signatures, source_names)
             if invalid_target is not None:
                 name, span = invalid_target
                 push(
@@ -1699,7 +1704,7 @@ def check_call_parens(
                     span,
                 )
                 return
-            at = explicit_call_statement_argument_without_parens(source, stmt.span)
+            at = explicit_call_statement_argument_without_parens(source, stmt_span)
             if at is not None:
                 push(
                     "callRequiresParens",
@@ -1707,7 +1712,7 @@ def check_call_parens(
                     at,
                 )
             bare = _implicit_parenthesized_bare_callable_call(
-                source, stmt.span, module_signatures, source_names
+                source, stmt_span, module_signatures, source_names
             )
             if bare is not None:
                 name, span = bare
@@ -1717,9 +1722,10 @@ def check_call_parens(
                     span,
                 )
             multi_arg = _implicit_parenthesized_multi_arg_call(
-                source, stmt.span, module_signatures, source_names
+                source, stmt_span, module_signatures, source_names
             )
-            if multi_arg is not None:
+            # `Me.PSet (1, 1)` is a drawing method's point, no argument list.
+            if multi_arg is not None and drawing_form_at(source, multi_arg[1].start) is None:
                 name, span = multi_arg
                 push(
                     "callStatementMultiArgParens",
@@ -1728,7 +1734,7 @@ def check_call_parens(
                     f"VBA rejects this form as a compile error.",
                     span,
                 )
-            implicit = _implicit_parenthesized_member_call(source, stmt.span, member_ctx)
+            implicit = _implicit_parenthesized_member_call(source, stmt_span, member_ctx)
             if implicit is not None:
                 _name, span = implicit
                 push(
@@ -1737,6 +1743,11 @@ def check_call_parens(
                     "they are prefixed with Call or used in an expression.",
                     span,
                 )
+
+        def visitor(stmt: LeafStatementNode) -> None:
+            check(stmt.span)
+            for branch in (stmt.single_line_if_branches or ()) if isinstance(stmt, StatementNode) else ():
+                check(branch)
 
         return visitor
 
@@ -1857,6 +1868,7 @@ def check_expression_call_parens(
     project_procedures: Mapping[str, Sequence[VbaProcedureSignature]] | None,
     project_visible_symbols: Sequence[VbaSymbol] | None,
     push: PushFn,
+    activity: ConditionalActivityTracker | None = None,
 ) -> ProcedureStatementVisitor:
     """A Function used inside an expression must parenthesize its argument list."""
     bare, qualified = _expression_callable_function_names(symbols, project_procedures)
@@ -1864,8 +1876,8 @@ def check_expression_call_parens(
     def factory(member: ProcedureNode) -> Callable[[LeafStatementNode], None] | None:
         source_names = source_name_scope_for(symbols, member, project_visible_symbols)
 
-        def visitor(stmt: LeafStatementNode) -> None:
-            hit = _parenless_expression_call(source, stmt.span, bare, qualified, source_names)
+        def check(stmt_span: Span) -> None:
+            hit = _parenless_expression_call(source, stmt_span, bare, qualified, source_names)
             if hit is not None:
                 name, span = hit
                 push(
@@ -1874,6 +1886,33 @@ def check_expression_call_parens(
                     f"parentheses: use '{name}(...)'.",
                     span,
                 )
+
+        # A block's own line tests a condition too, and the statement walk does
+        # not reach it: `If Twice 3 > 2 Then`, `Do While Twice 3 > 2`, `Loop Until
+        # Twice 3` (XLIDE issue #1726). An ElseIf line is a statement of the walk
+        # already. Upstream recurses; this walks pre-order on an explicit stack.
+        stack: list[Iterator[BodyNode]] = [iter(member.body)]
+        while stack:
+            node = next(stack[-1], None)
+            if node is None:
+                stack.pop()
+                continue
+            body = getattr(node, "body", None)
+            if is_leaf_statement(node) or body is None or is_inactive_node(activity, node):
+                continue
+            if isinstance(node, IfBlockNode) and node.branches:
+                check(node.branches[0].header_span)
+            before, after = block_header_statements(source, node)
+            for line in (before, after):
+                if line is not None:
+                    check(line.span)
+            stack.append(iter(body))
+
+        def visitor(stmt: LeafStatementNode) -> None:
+            # A one-line If's condition, then each statement it carries (issue #1726).
+            check(stmt.span)
+            for branch in (stmt.single_line_if_branches or ()) if isinstance(stmt, StatementNode) else ():
+                check(branch)
 
         return visitor
 
@@ -1907,12 +1946,20 @@ def _parenless_expression_call(
     source_names: SourceNameScope | None,
 ) -> tuple[str, Span] | None:
     toks = statement_tokens(source, span)
-    if not toks or _is_non_assignment_statement_leader(_statement_head_word(toks)):
+    if not toks:
         return None
-    eq = top_level_operator_index(toks, "=")
-    if eq < 0:
-        return None
-    for i in range(eq + 1, len(toks) - 1):
+    end = len(toks)
+    condition = _condition_token_range(toks)
+    if condition is not None:
+        eq = condition[0] - 1
+        end = condition[1]
+    else:
+        if _is_non_assignment_statement_leader(_statement_head_word(toks)):
+            return None
+        eq = top_level_operator_index(toks, "=")
+        if eq < 0:
+            return None
+    for i in range(eq + 1, end - 1):
         tok = toks[i]
         name = token_name(tok)
         if not name or not _is_expression_callable_at(toks, i, name, bare, qualified, source_names):
@@ -1922,12 +1969,38 @@ def _parenless_expression_call(
             if not qualifier or qualified_procedure_key(qualifier, name) not in qualified:
                 continue  # object member calls need receiver typing
         nxt = toks[i + 1]
-        if not _is_parenless_argument_start(nxt):
+        if not is_parenless_argument_start(nxt):
             continue
         gap = source[span.start + tok.end : span.start + nxt.start]
         if not any(c.isspace() for c in gap):
             continue
         return (name, Span(span.start + tok.start, span.start + tok.end))
+    return None
+
+
+def _condition_token_range(toks: Sequence[VbaToken]) -> tuple[int, int] | None:
+    """Port of conditionTokenRange: the tokens of the condition a statement tests,
+    as (from, to), which is an expression as an assignment's value is: after If or
+    ElseIf up to Then, after While, and after Do or Loop with While or Until (XLIDE
+    issue #1726). `If Twice 3 > 2 Then` is a Syntax error in the VBE as `n = Twice
+    3` is."""
+    first = first_executable_token_index(toks)
+    lead = token_text(toks[first] if first < len(toks) else None)
+    if lead in ("if", "elseif"):
+        then = next(
+            (
+                i
+                for i in range(first + 1, len(toks))
+                if toks[i].kind is TokenKind.KEYWORD and token_text(toks[i]) == "then"
+            ),
+            -1,
+        )
+        return (first + 1, len(toks) if then < 0 else then)
+    if lead == "while":
+        return (first + 1, len(toks))
+    following = token_text(toks[first + 1] if first + 1 < len(toks) else None)
+    if lead in ("do", "loop") and following in ("while", "until"):
+        return (first + 2, len(toks))
     return None
 
 
@@ -1960,7 +2033,7 @@ _NON_ASSIGNMENT_LEADERS = frozenset(
 )
 
 
-def _is_parenless_argument_start(tok: VbaToken | None) -> bool:
+def is_parenless_argument_start(tok: VbaToken | None) -> bool:
     if tok is None:
         return False
     if tok.kind in (
@@ -2014,9 +2087,8 @@ def _incomplete_assignment_value(toks: Sequence[VbaToken], offset: int) -> tuple
     inline Else (XLIDE issue #1415, measured in Excel, Word, PowerPoint and
     Access 16.0). Only a statement that is an assignment is read: a target of
     names, `.` and `!` members and argument lists, then `=`. A Print list keeps
-    its commas. A value that ends at an operator, `n = 1 +`, is a Syntax error
-    too, but it is also a line being typed, and stays quiet on purpose (see the
-    realtime recovery tests). Returns (span, why)."""
+    its commas. A value that ends at an operator, `n = 1 +`, is
+    incomplete_expression's. Returns (span, why)."""
     first = first_executable_token_index(toks)
     i = first
     if token_text(_at(toks, i)) in ("let", "set"):
@@ -2144,12 +2216,39 @@ def check_invalid_expression_syntax(
     symbols: ModuleSymbols,
     project_visible_symbols: Sequence[VbaSymbol] | None,
     push: PushFn,
+    activity: ConditionalActivityTracker | None = None,
 ) -> ProcedureStatementVisitor:
     """Incomplete member access, the unsupported `?` operator, and invalid operator runs."""
+
+    def check_operands(span: Span) -> bool:
+        missing = incomplete_expression(statement_tokens(source, span), span.start)
+        if missing is not None:
+            push("invalidExpressionSyntax", f"{missing[1]} This is a VBE compile error: Syntax error.", missing[0])
+        return missing is not None
 
     def factory(member: ProcedureNode) -> Callable[[LeafStatementNode], None] | None:
         env = type_environment_for(symbols, member)
         proc_sym = procedure_symbol_for(symbols, member)
+        # A block's own line holds expressions too, and the statement walk does
+        # not reach it: `If n > Then`, `For i = 1 + To 3`, `Loop Until n >` (XLIDE
+        # issue #1732). An ElseIf or Case line is a statement of the walk.
+        # Upstream recurses; this walks pre-order on an explicit stack.
+        stack: list[Iterator[BodyNode]] = [iter(member.body)]
+        while stack:
+            node = next(stack[-1], None)
+            if node is None:
+                stack.pop()
+                continue
+            body = getattr(node, "body", None)
+            if is_leaf_statement(node) or body is None or is_inactive_node(activity, node):
+                continue
+            if isinstance(node, IfBlockNode) and node.branches:
+                check_operands(node.branches[0].header_span)
+            before, after = block_header_statements(source, node)
+            for line in (before, after):
+                if line is not None:
+                    check_operands(line.span)
+            stack.append(iter(body))
 
         def resolve_scalar_type(name: str) -> SourceDeclaredType:
             return declared_type_for_source_binding(
@@ -2213,6 +2312,8 @@ def check_invalid_expression_syntax(
                     else f"Invalid operator sequence '{text}'; this will fail to compile as a syntax error.",
                     hit_span,
                 )
+                return
+            if check_operands(stmt.span):
                 return
             juxtaposed = _juxtaposed_rhs_values(source, stmt.span)
             if juxtaposed is not None:
@@ -2424,7 +2525,16 @@ def _invalid_operator_sequence(source: str, span: Span) -> tuple[str, Span, str 
         end = operator_end
         while end + 1 < len(toks) and is_non_unary_binary_operator(toks[end + 1]):
             end += 1
-        if end > operator_end or operator_end == len(toks) - 1:
+        # `Debug.Print big^`: a `^` glued to the name it ends the statement after
+        # is the name's LongLong type character (XLIDE issue #1732).
+        type_character = (
+            end == operator_end
+            and toks[i].raw_text == "^"
+            and i > 0
+            and toks[i - 1].end == toks[i].start
+            and token_name(toks[i - 1]) is not None
+        )
+        if end > operator_end or (operator_end == len(toks) - 1 and not type_character):
             first = toks[i]
             last = toks[end]
             return (
@@ -2433,4 +2543,95 @@ def _invalid_operator_sequence(source: str, span: Span) -> tuple[str, Span, str 
                 None,
             )
         i = operator_end + 1
+    return None
+
+
+# The words that end an expression: nothing an operator can take as its operand.
+_EXPRESSION_ENDING_WORDS = frozenset({"then", "to", "else", "goto", "gosub"})
+
+# The words a condition, a value or a bound follows, so an operator next has no
+# left operand.
+_EXPRESSION_OPENING_WORDS = frozenset({"if", "elseif", "while", "until", "case", "to", "then", "else"})
+
+# The comparisons a Case arm may start with: the VBE reads `Case > 5` as `Case Is > 5`.
+_CASE_COMPARISONS = frozenset({"=", "<", ">", "<=", ">=", "<>"})
+
+
+def incomplete_expression(all_toks: Sequence[VbaToken], offset: int) -> tuple[Span, str] | None:
+    """Port of incompleteExpression: an expression with a part missing (XLIDE
+    issue #1732, measured in Excel, Word, PowerPoint and Access 16.0, each a
+    compile error), as (span, why):
+
+    - an operator the expression ends after: `n = 1 +`, `If n > Then`, `n = (1
+      *)`, `Twice(1 +, 2)`, `For i = 1 + To 3`, `n = Twice(a:=)`;
+    - an operator an expression starts with: `n = (* 1)`, `If > n Then`;
+    - `To` or a For's `Step` with no bound after it: `Case 1 To`;
+    - a line that tests or names nothing: `If Then`, `With`, `Select Case`,
+      `Case`.
+
+    `+`, `-` and `Not` take one operand, so they are read only for what follows
+    them. Left alone: a member named like an operator, `o.Is`; an `&` or `^`
+    glued to the name before it, which is its type character, `Twice(total&)`;
+    and a Case arm's own `Is` and the comparison it may start with."""
+    toks = [tok for tok in all_toks if tok.kind is not TokenKind.COMMENT]
+    first = first_executable_token_index(toks)
+    if first >= len(toks):
+        return None
+    head = token_text(toks[first])
+    is_case = head == "case"
+
+    def at(tok: VbaToken, why: str) -> tuple[Span, str]:
+        return (Span(offset + tok.start, offset + tok.end), why)
+
+    second = toks[first + 1] if first + 1 < len(toks) else None
+    if head in ("if", "elseif") and second is not None and second.kind is TokenKind.KEYWORD and token_text(second) == "then":
+        return at(toks[first], f"'{toks[first].raw_text}' has no condition.")
+    if (head == "with" or is_case) and toks[first].kind is TokenKind.KEYWORD and second is None:
+        return at(toks[first], f"'{toks[first].raw_text}' has nothing after it.")
+    if head == "select" and second is not None and token_text(second) == "case" and first + 2 >= len(toks):
+        return at(second, "'Select Case' has nothing to test.")
+    for i in range(first + 1, len(toks)):
+        tok = toks[i]
+        prev = toks[i - 1]
+        word = token_text(tok)
+        binary = is_non_unary_binary_operator(tok)
+        unary = (
+            tok.raw_text in ("+", "-")
+            if tok.kind is TokenKind.OPERATOR
+            else tok.kind is TokenKind.KEYWORD and word == "not"
+        )
+        # `To` and a For's `Step` take a bound as an operator takes an operand.
+        bound = (tok.kind is TokenKind.KEYWORD and word == "to") or (word == "step" and head == "for")
+        if (not binary and not unary and not bound) or prev.raw_text in (".", "!"):
+            continue
+        if tok.raw_text in ("&", "^") and prev.end == tok.start and token_name(prev) is not None:
+            continue
+        if is_case and word == "is":
+            continue
+        nxt = toks[i + 1] if i + 1 < len(toks) else None
+        # A For that ends at its To or Step is the For rule's to report.
+        if bound and nxt is None and head == "for":
+            continue
+        next_word = token_text(nxt)
+        if (
+            nxt is None
+            or nxt.kind is TokenKind.COLON
+            or nxt.raw_text in (")", ",", ";")
+            or (nxt.kind is TokenKind.KEYWORD and next_word in _EXPRESSION_ENDING_WORDS)
+            or (next_word == "step" and head == "for")
+        ):
+            return at(tok, f"'{tok.raw_text}' has nothing after it.")
+        if not binary or tok.raw_text == ":=" or (is_case and tok.raw_text in _CASE_COMPARISONS):
+            continue
+        # `o.Else = 1`: a member named like a keyword is a name.
+        before = toks[i - 2].raw_text if i >= 2 else None
+        prev_word = "" if before in (".", "!") else token_text(prev)
+        # `Const K = * 1`. `=<` and `=>` are one comparison to the VBE.
+        if (
+            prev.raw_text in ("(", ",", ";")
+            or (prev.raw_text == "=" and tok.raw_text not in _CASE_COMPARISONS)
+            or (prev.kind is TokenKind.KEYWORD and prev_word in _EXPRESSION_OPENING_WORDS)
+            or (prev_word == "step" and head == "for")
+        ):
+            return at(tok, f"'{tok.raw_text}' has nothing before it.")
     return None

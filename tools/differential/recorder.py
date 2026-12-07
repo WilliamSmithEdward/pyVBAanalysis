@@ -53,7 +53,6 @@ STAMPED_METHODS: dict[str, str] = {
     "hiddenTypeNames": "hidden_type_names",
     "runnableProcedureNames": "runnable_procedure_names",
     "writtenNames": "written_names",
-    "nameMentions": "name_mentions",
     "sheetChanges": "sheet_changes",
     "openedFileNumbers": "opened_file_numbers",
 }
@@ -90,7 +89,7 @@ const __RECORD_PROJECT_KEYS = [
 \t'projectTypes', 'implementedInterfaces', 'projectVisibleSymbols', 'knownNonTypeNames',
 \t'projectIntegerConstants', 'projectStringLiteralWords', 'hostModel', 'parsedModule',
 \t'walkProcedureFilter', 'hiddenTypeNames', 'projectRunnableProcedures', 'projectWrittenNames',
-\t'projectNameMentions', 'projectSheetChanges', 'projectOpenedFileNumbers',
+\t'projectSheetChanges', 'projectOpenedFileNumbers',
 ];
 
 // A hand-built object option whose Sets JSON would drop: its Sets become arrays.
