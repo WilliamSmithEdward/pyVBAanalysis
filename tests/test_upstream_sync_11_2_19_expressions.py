@@ -11,7 +11,8 @@ from typing import Any
 
 import pytest
 
-from pyvbaanalysis import analyze_project
+from pyvbaanalysis import analyze_module, analyze_project
+from pyvbaanalysis.diagnostics import AnalyzeModuleOptions
 from pyvbaanalysis.diagnostics.model import DiagnosticSeverity
 from pyvbaanalysis.symbols import ModuleInput, ModuleSymbolKind
 
@@ -195,3 +196,36 @@ def test_member_after_type_message_and_span() -> None:
     assert "'Collection' is a class or Enum of a library" in hit.message
     assert "'Collection.Count' is no type" in hit.message
     assert not re.search(r"reference|CreateObject", hit.message, re.IGNORECASE)
+
+
+# dd50d934: the malformedLines hunk only; the quick fixes are out of scope
+# (quickFixAudit187.test.ts).
+
+
+def _procedure(*body: str) -> str:
+    lines = ["Option Explicit", "Public Sub Main()", "    Dim c As Collection", "    Dim n As Long"]
+    return "\n".join([*lines, *(f"    {line}" for line in body), "End Sub", ""])
+
+
+def _module_errors(source: str) -> list[str]:
+    found = analyze_module(source, AnalyzeModuleOptions(module_name="M", module_kind=ModuleSymbolKind.STANDARD))
+    return [d.code for d in found if d.severity is DiagnosticSeverity.ERROR]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "If False Then Debug.Print 1 Else Set c = New Collection",
+        "If False Then Debug.Print 1 Else Let n = 2",
+        "If False Then Debug.Print 1 Else Call Beep",
+        "If False Then Debug.Print Else Set c = Nothing",
+        "If False Then Debug.Print 1; 2 Else Set c = Nothing",
+    ],
+)
+def test_statement_after_one_line_if_else_is_no_print_list(line: str) -> None:
+    assert _module_errors(_procedure(line)) == []
+
+
+def test_statement_keyword_inside_print_list_is_still_refused() -> None:
+    found = analyze_module(_procedure("If False Then Debug.Print Set Else n = 2"), AnalyzeModuleOptions(module_name="M"))
+    assert "reserved-keyword-in-expression" in [d.code for d in found]

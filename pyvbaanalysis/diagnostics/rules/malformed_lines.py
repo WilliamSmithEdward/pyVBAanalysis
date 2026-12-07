@@ -867,6 +867,11 @@ def _check_value_keywords(
         if raw == ")":
             depth -= 1
             continue
+        # A one-line If's Else ends the Print list or the value before it, and a
+        # statement follows: `If x Then Debug.Print 1 Else Set c = Nothing`
+        # compiles (XLIDE #1729, measured in Excel, Word, PowerPoint and Access 16.0).
+        if depth == 0 and i >= value_from >= 0 and tok.kind is TokenKind.KEYWORD and token_text(tok) == "else":
+            return
         if tok.kind is not TokenKind.KEYWORD or token_text(tok) not in _STATEMENT_KEYWORDS:
             continue
         if depth == 0 and (value_from < 0 or i < value_from):
