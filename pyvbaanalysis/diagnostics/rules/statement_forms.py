@@ -131,6 +131,9 @@ def _element_assignment_target(toks: Sequence[VbaToken], first: int) -> str | No
 
 _SCALAR_OPERATORS = frozenset({"=", "<", ">", "<=", ">=", "<>", "+", "-", "*", "/", "\\", "&", "^"})
 
+# The type-declaration characters, which the lexer gives as a token of their own.
+_TYPE_DECLARATION_CHARACTERS = frozenset({"%", "&", "^", "@", "!", "#", "$"})
+
 # Excel's Sheets and Worksheets, whose default member is typed Object (issue #369).
 _SHEETS_TYPES = frozenset({"excel.sheets", "excel.worksheets"})
 
@@ -446,12 +449,20 @@ def _check_procedure(
                     token_name(_at(toks, i - 2)) if _raw_at(toks, i - 1) == "." else None
                 )
                 qualifier = qualifier_raw.lower() if qualifier_raw is not None else None
+                # `F#(1, 2)` calls F: the type-declaration character stands between
+                # the name and its arguments (XLIDE issue #1752).
+                suffixed_call = (
+                    (_raw_at(toks, i + 1) or "") in _TYPE_DECLARATION_CHARACTERS
+                    and toks[i + 1].start == toks[i].end
+                    and _raw_at(toks, i + 2) == "("
+                )
                 if (
                     name
                     and bare_lower is not None
                     and home
                     and target is not None
                     and i > eq
+                    and not suffixed_call
                     and (_raw_at(toks, i + 1) or "") not in ("(", ".", "!", ":=")
                     # `n = Twice 3` gives its argument outside parentheses, a Syntax
                     # error that expression-call-requires-parens reports (XLIDE #1726).

@@ -399,6 +399,12 @@ class ParenthesizedCallName:
     name: str
     paren_index: int
     name_end_index: int
+    # The name without its type-declaration character, where it has one.
+    base_name: str | None = None
+
+
+# The type-declaration characters, which the lexer gives as a token of their own.
+_CALL_TYPE_CHARACTERS = frozenset({"$", "%", "&", "^", "@", "!", "#"})
 
 
 def parenthesized_call_name_at(
@@ -407,17 +413,25 @@ def parenthesized_call_name_at(
     base_name = token_name(toks[name_index])
     if not base_name:
         return None
+    # `Left$(s, 1)` names VBA's Left$, and `F#(1, 2)` calls F: the VBE reads a
+    # character between a name and an adjacent `(` as the name's, whichever it is
+    # (XLIDE issue #1752, measured in Excel 16.0).
     suffix = toks[name_index + 1] if name_index + 1 < len(toks) else None
     after_suffix = toks[name_index + 2] if name_index + 2 < len(toks) else None
     if (
         suffix is not None
-        and suffix.raw_text == "$"
+        and suffix.raw_text in _CALL_TYPE_CHARACTERS
         and toks[name_index].end == suffix.start
         and after_suffix is not None
         and after_suffix.raw_text == "("
         and suffix.end == after_suffix.start
     ):
-        return ParenthesizedCallName(f"{base_name}$", name_index + 2, name_index + 1)
+        return ParenthesizedCallName(
+            f"{base_name}$" if suffix.raw_text == "$" else base_name,
+            name_index + 2,
+            name_index + 1,
+            base_name,
+        )
     if suffix is not None and suffix.raw_text == "(":
         return ParenthesizedCallName(base_name, name_index + 1, name_index)
     return None
@@ -441,6 +455,22 @@ def expression_calls(
         call_name = parenthesized_call_name_at(toks, i)
         if call_name is None:
             continue
+        # `S$(1)` with S a Function of the project calls S (XLIDE issue #1752).
+        callee_qualifier = token_name(toks[i - 2]) if i >= 2 and toks[i - 1].raw_text == "." else None
+
+        def declared(candidate: str, callee_qualifier: str | None = callee_qualifier) -> bool:
+            if callee_qualifier:
+                return qualified_procedure_key(callee_qualifier, candidate) in module_signatures
+            return callable_signature_for(candidate, module_signatures, source_names) is not None
+
+        name = (
+            call_name.base_name
+            if call_name.base_name
+            and call_name.base_name != call_name.name
+            and not declared(call_name.name)
+            and declared(call_name.base_name)
+            else call_name.name
+        )
         # `Take (i)` as a statement passes `(i)` as its one argument: the space
         # makes the parentheses part of the argument, which is then a copy (XLIDE
         # issue #111). `Take(i)` glued, and `x = Take (i)` inside an expression,
@@ -464,7 +494,7 @@ def expression_calls(
         qualifier = (
             token_name(toks[i - 2]) if i >= 2 and toks[i - 1].raw_text == "." else None
         )
-        lookup_key = qualified_procedure_key(qualifier, call_name.name) if qualifier else None
+        lookup_key = qualified_procedure_key(qualifier, name) if qualifier else None
         # `VBA.Len()` names VBA's own function, whatever the project calls Len,
         # for a caller that asks for these calls (XLIDE issue #1414).
         vba_library = (
@@ -474,7 +504,7 @@ def expression_calls(
             and not (i >= 3 and toks[i - 3].raw_text == ".")
             and lookup_key not in module_signatures
             and not module_qualifier_shadowed(qualifier, source_names)
-            and resolve_runtime_function(call_name.name) is not None
+            and resolve_runtime_function(name) is not None
         )
         if qualifier and not vba_library and (
             lookup_key is None
@@ -489,7 +519,7 @@ def expression_calls(
         elif lookup_key is not None:
             if lookup_key not in module_signatures:
                 continue
-        elif callable_signature_for(call_name.name, module_signatures, source_names) is None:
+        elif callable_signature_for(name, module_signatures, source_names) is None:
             continue
         close = match_paren_from(toks, call_name.paren_index)
         if close < 0:
@@ -498,7 +528,7 @@ def expression_calls(
         split = empty_arg_split() if not inner else split_arg_slots(inner, span.start)
         out.append(
             CallArguments(
-                name=call_name.name,
+                name=name,
                 qualifier=qualifier,
                 vba_library=vba_library,
                 lookup_key=None if vba_library else lookup_key,

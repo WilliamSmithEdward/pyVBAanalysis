@@ -255,6 +255,28 @@ def _variable_named(ctx: _Context, proc_sym: VbaSymbol | None, name: str) -> Vba
     )
 
 
+def _function_return_type_named(ctx: _Context, proc_sym: VbaSymbol | None, name: str) -> str | None:
+    """The type a Function of the module or project returns, where it returns no
+    array and its type is known: its As clause, or Variant for one of this module
+    with none when no Deftype line could type it. Another module's Function with no
+    As clause is left unknown, since a Deftype line there may type it."""
+    binding = source_identifier_binding(
+        ctx.symbols, proc_sym, ctx.project_visible_symbols, name, BareIdentifierContext.EXPRESSION
+    )
+    if (
+        binding.scope is BareIdentifierResolutionScope.UNRESOLVED
+        or binding.scope is BareIdentifierResolutionScope.AMBIGUOUS
+        or len(binding.definitions) != 1
+    ):
+        return None
+    definition = binding.definitions[0]
+    if definition.kind is not VbaSymbolKind.FUNCTION or definition.is_array:
+        return None
+    if definition.as_type is not None:
+        return definition.as_type
+    return "Variant" if ctx.untyped_is_variant and definition.module_name == ctx.symbols.module_name else None
+
+
 def _scalar_function_named(ctx: _Context, proc_sym: VbaSymbol | None, name: str) -> str | None:
     """The scalar type a Function of the module or project returns, when the name is one."""
     binding = source_identifier_binding(
@@ -1130,7 +1152,24 @@ def _check_type_suffixes(
         ):
             continue
         variable = _variable_named(ctx, proc_sym, name)
-        if variable is None or variable.is_array:
+        if variable is None:
+            # `n = F&(1, 2)` with F a Function As Double, and `W$(1)` with W one
+            # with no As clause (XLIDE issue #1752, measured in Excel, Word,
+            # PowerPoint and Access 16.0). `Left$` is VBA's own Left$ whatever Left
+            # the project declares (issue #645).
+            vba_dollar_function = suffix_tok.raw_text == "$" and resolve_runtime_function(f"{name}$") is not None
+            returns_as = None if vba_dollar_function else _function_return_type_named(ctx, proc_sym, name)
+            returns = normalize_type(returns_as)
+            if returns and returns != suffix_type:
+                ctx.push(
+                    "typeSuffixMismatch",
+                    f"'{name}{suffix_tok.raw_text}' says {suffix_type}, but the Function '{name}' returns "
+                    f"{returns_as}. This is a VBE compile error: Type-declaration character does not match "
+                    "declared data type.",
+                    Span(span.start + name_tok.start, span.start + suffix_tok.end),
+                )
+            continue
+        if variable.is_array:
             continue
         declared = normalize_type(variable.as_type)
         if declared is None and ctx.untyped_is_variant:

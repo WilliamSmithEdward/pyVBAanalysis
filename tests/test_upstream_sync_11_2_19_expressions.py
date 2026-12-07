@@ -651,3 +651,43 @@ def test_1751_still_reports_a_use_no_arm_declares() -> None:
         "End Function", "#End If", "", "Public Sub UseIt()", "    Debug.Print F", "End Sub",
     ]
     assert "'F'" in "\n".join(_split_sources({"Module1": source}))
+
+
+# ccf167af: a call with a type-declaration character is a call
+# (typeCharacterCalls1752.test.ts, the issue1752_* oracle cases).
+
+_CHARACTER_CASES = [case for case in _ORACLE if case["id"].startswith("issue1752_")]
+
+
+def _character_errors(case: dict[str, Any]) -> list[str]:
+    modules = [oracle_module_input(module) for module in case["modules"]]
+    return _split_errors(modules, host=case.get("host", "excel"))
+
+
+def test_1752_has_every_measured_case() -> None:
+    assert len(_CHARACTER_CASES) == 84
+
+
+@pytest.mark.parametrize("case", _CHARACTER_CASES, ids=[case["id"] for case in _CHARACTER_CASES])
+def test_1752_agrees_with_the_vbe(case: dict[str, Any]) -> None:
+    found = _character_errors(case)
+    if case["expected"] == "accepted":
+        assert found == []
+    else:
+        assert len(found) == 1, "\n".join(found)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "error"),
+    [
+        ("issue1752_excel_call_long_on_double", "Type-declaration character does not match declared data type"),
+        ("issue1752_excel_call_string_on_untyped", "Type-declaration character does not match declared data type"),
+        ("issue1752_excel_read_double_no_args", "Argument not optional"),
+        ("issue1752_excel_call_double_too_few", "Argument not optional"),
+        ("issue1752_excel_call_double_too_many", "Wrong number of arguments"),
+        ("issue1752_excel_string_local_indexed_with_character", "Expected array"),
+    ],
+)
+def test_1752_names_the_error_the_vbe_gives(case_id: str, error: str) -> None:
+    case = next(case for case in _CHARACTER_CASES if case["id"] == case_id)
+    assert error in _character_errors(case)[0]
