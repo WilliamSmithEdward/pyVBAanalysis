@@ -778,7 +778,7 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     DiagnosticRuleEntry(
         name="invalidExpressionSyntax",
         procedure_statements=lambda ctx, push: check_invalid_expression_syntax(
-            ctx.source, ctx.symbols, ctx.opts.project_visible_symbols, push
+            ctx.source, ctx.symbols, ctx.opts.project_visible_symbols, push, ctx.activity
         ),
     ),
     DiagnosticRuleEntry(

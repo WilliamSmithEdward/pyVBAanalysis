@@ -6,6 +6,7 @@ tests for that commit.
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -14,7 +15,10 @@ import pytest
 from pyvbaanalysis import analyze_module, analyze_project
 from pyvbaanalysis.diagnostics import AnalyzeModuleOptions
 from pyvbaanalysis.diagnostics.model import DiagnosticSeverity
+from pyvbaanalysis.evidence import DATA_DIR
 from pyvbaanalysis.symbols import ModuleInput, ModuleSymbolKind
+
+_ORACLE: list[dict[str, Any]] = json.loads((DATA_DIR / "vbe_oracle_cases.json").read_text(encoding="utf-8"))["cases"]
 
 # 33ef5883 and 01cadce5: a name after a type where a type is named
 # (memberAfterClassName1720.test.ts).
@@ -349,3 +353,149 @@ def test_branch_call_outside_parentheses_is_call_requires_parens(line: str) -> N
     found = analyze_module(source, AnalyzeModuleOptions(module_name="M", module_kind=ModuleSymbolKind.STANDARD))
     assert [d.code for d in found if d.code == "argument-count"] == []
     assert [d.code for d in found if d.severity is DiagnosticSeverity.ERROR] == ["call-requires-parens"]
+
+
+# e3f18388: an expression with a part missing (incompleteExpression1732.test.ts,
+# the issue1732_* oracle cases).
+
+_MEASURED_1732 = [case for case in _ORACLE if case["id"].startswith("issue1732_")]
+
+
+def _errors_1732(source: str, host: str = "excel") -> list[Any]:
+    options = AnalyzeModuleOptions(
+        module_name="XlideOracleModule", module_kind=ModuleSymbolKind.STANDARD, host=host, known_identifiers=frozenset()
+    )
+    return [d for d in analyze_module(source, options) if d.severity is DiagnosticSeverity.ERROR]
+
+
+def _by_name_1732(name: str) -> str:
+    return str(next(case for case in _MEASURED_1732 if case["id"] == f"issue1732_excel_{name}")["modules"][0]["source"])
+
+
+def _body_1732(*lines: str) -> str:
+    return "\n".join(["Option Explicit", "Public Sub Main()", "    Dim n As Long", *(f"    {line}" for line in lines), "End Sub", ""])
+
+
+def test_1732_has_every_measured_shape_in_four_hosts() -> None:
+    assert len(_MEASURED_1732) == 864
+
+
+@pytest.mark.parametrize("case", _MEASURED_1732, ids=[case["id"] for case in _MEASURED_1732])
+def test_1732_error_exactly_where_the_vbe_refuses(case: dict[str, Any]) -> None:
+    source = case["modules"][0]["source"]
+    host = case.get("host", "excel")
+    rejected = case["expected"] == "rejected"
+    assert bool(_errors_1732(source, host)) == rejected
+    assert bool(_errors_1732(source.replace("\r\n", "\n"), host)) == rejected
+
+
+@pytest.mark.parametrize(
+    ("name", "operator"),
+    [
+        ("print_plus", "+"), ("assign_plus", "+"), ("assign_minus", "-"), ("if_gt_then", ">"), ("paren_plus", "+"),
+        ("paren_star", "*"), ("abs_plus", "+"), ("plus_before_else", "+"), ("plus_before_colon", "+"),
+        ("twice_plus_comma", "+"), ("for_from_plus_to", "+"), ("for_to_plus_step", "+"), ("loop_until_gt", ">"),
+        ("case_plus", "+"), ("twice_named_nothing", ":="), ("paren_not", "Not"), ("print_plus_semicolon", "+"),
+    ],
+)
+def test_1732_operator_with_nothing_after_it(name: str, operator: str) -> None:
+    source = _by_name_1732(name)
+    found = _errors_1732(source)
+    assert [d.code for d in found] == ["invalid-expression-syntax"]
+    assert source[found[0].span.start : found[0].span.end] == operator
+    assert found[0].message == f"'{operator}' has nothing after it. This is a VBE compile error: Syntax error."
+
+
+@pytest.mark.parametrize(
+    ("name", "operator"),
+    [
+        ("paren_leading_star", "*"), ("if_leading_gt", ">"), ("arg_leading_star", "*"), ("comma_leading_star", "*"),
+        ("for_to_leading_star", "*"), ("case_leading_star", "*"), ("print_semicolon_leading_star", "*"),
+    ],
+)
+def test_1732_operator_with_nothing_before_it(name: str, operator: str) -> None:
+    found = _errors_1732(_by_name_1732(name))
+    assert [d.code for d in found] == ["invalid-expression-syntax"]
+    assert found[0].message == f"'{operator}' has nothing before it. This is a VBE compile error: Syntax error."
+
+
+@pytest.mark.parametrize(
+    ("name", "why"),
+    [
+        ("if_nothing_then", "'If' has no condition."), ("elseif_nothing_then", "'ElseIf' has no condition."),
+        ("with_nothing", "'With' has nothing after it."), ("case_nothing", "'Case' has nothing after it."),
+        ("select_nothing", "'Select Case' has nothing to test."), ("case_to_nothing", "'To' has nothing after it."),
+    ],
+)
+def test_1732_line_that_tests_or_names_nothing(name: str, why: str) -> None:
+    found = _errors_1732(_by_name_1732(name))
+    assert [d.message for d in found] == [f"{why} This is a VBE compile error: Syntax error."]
+
+
+def test_1732_declaration_says_what_the_vbe_says() -> None:
+    def message(name: str) -> list[str]:
+        return [f"{d.code}: {d.message}" for d in _errors_1732(_by_name_1732(name))]
+
+    prefix = "unexpected-declaration-token: "
+    assert message("const_plus") == [f"{prefix}'+' has nothing after it. This is a VBE compile error: Syntax error."]
+    assert message("dim_bound_plus") == [f"{prefix}'+' has nothing after it. This is a VBE compile error: Syntax error."]
+    expected = f"{prefix}'+' has nothing after it. This is a VBE compile error: Expected: expression."
+    assert message("module_const_plus") == [expected]
+    assert message("module_bound_plus_to") == [expected]
+    assert message("module_optional_plus") == [expected]
+    assert message("module_const_leading_star") == [
+        f"{prefix}'*' has nothing before it. This is a VBE compile error: Expected: expression."
+    ]
+
+
+def test_1732_block_line_inside_inactive_if_arm_is_nothing() -> None:
+    assert _errors_1732(_body_1732("#If Mac Then", "If n > Then", "End If", "n = 1 +", "#End If")) == []
+
+
+def test_1732_comment_string_and_continued_line_are_left_alone() -> None:
+    source = _body_1732("n = 1 ' +", 'Debug.Print "1 +"', "n = 1 + _", "    2", "If n > _", "    1 Then n = 2")
+    assert _errors_1732(source) == []
+
+
+def test_1732_first_of_two_on_a_line_and_each_line() -> None:
+    source = _body_1732("n = (1 +) + (2 *)", "n = 2 -")
+    assert [source[d.span.start : d.span.end] for d in _errors_1732(source)] == ["+", "-"]
+
+
+def test_1732_if_that_jumps_needs_no_then() -> None:
+    assert _errors_1732(_body_1732("If n = 1 GoTo Done", "If n = -1 GoTo Done Else GoTo 10", "10 n = 2", "Done:")) == []
+    assert "if-missing-then" in [d.code for d in _errors_1732(_body_1732("If n = 1 GoSub Done", "Done:"))]
+    assert "if-missing-then" in [d.code for d in _errors_1732(_body_1732("If n = 1 GoTo"))]
+    assert "if-missing-then" in [d.code for d in _errors_1732(_body_1732("If n = 1 n = 2"))]
+
+
+def test_1732_go_to_is_goto_and_calls_nothing() -> None:
+    def codes(source: str) -> list[str]:
+        options = AnalyzeModuleOptions(
+            module_name="XlideOracleModule", module_kind=ModuleSymbolKind.STANDARD, known_procedures=frozenset()
+        )
+        return [d.code for d in analyze_module(source, options)]
+
+    assert "unknown-call" not in codes(_body_1732("Go To Done", "Done:"))
+    assert "unknown-call" in codes(_body_1732("Go 1"))
+
+
+def test_1732_case_equals_is_a_select_arm() -> None:
+    assert _errors_1732(_body_1732("Select Case n", "Case = 3", "Case > 5, < 0", "End Select")) == []
+
+
+def test_1732_caret_ending_a_statement_after_a_name_is_its_type_character() -> None:
+    assert _errors_1732(_body_1732("Dim big^", "big^ = 5", "Debug.Print big^", "Debug.Print big^; big^")) == []
+    assert [d.code for d in _errors_1732(_body_1732("n = 2 ^"))] == ["invalid-expression-syntax"]
+
+
+def test_1732_trailing_plus_is_reported_once_on_its_operator() -> None:
+    # controlFlow.test.ts: a trailing `+` is reported once, on its operator.
+    for source in [
+        "Sub T()\n    x = 1 +\n    y = 2\nEnd Sub\n",
+        "Sub T()\n    x = 1 +\nEnd Sub\n",
+        "Sub T()\n    x = 1 +\nEnd Sub\nSub U()\n    y = 2\nEnd Sub\n",
+    ]:
+        hits = [d for d in analyze_module(source) if d.code == "invalid-expression-syntax"]
+        assert len(hits) == 1
+        assert source[hits[0].span.start : hits[0].span.end] == "+"

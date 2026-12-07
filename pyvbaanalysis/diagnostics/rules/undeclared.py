@@ -656,6 +656,14 @@ def check_unknown_call_statement(
             if hit is not None and control is not None:
                 push(control[0], control[1], hit.span)
                 return
+            # `Go To Done` is GoTo written as two words, and calls nothing (XLIDE
+            # issue #1732, measured in Excel, Word, PowerPoint and Access 16.0).
+            if hit is not None and hit.name.lower() == "go":
+                toks = statement_tokens(source, stmt.span)
+                at = next((k for k, tok in enumerate(toks) if stmt.span.start + tok.start == hit.span.start), -1)
+                following = toks[at + 1] if at + 1 < len(toks) else None
+                if following is not None and following.kind is TokenKind.KEYWORD and token_text(following) == "to":
+                    return
             if hit is not None and not is_known(hit.name, proc_sym):
                 call = extract_call(source, stmt.span)
                 data = (
@@ -1108,7 +1116,14 @@ def check_undeclared_variables(
                 and scalar_target[0].lower() == "date"
                 and not _starts_with_let(statement_tokens(source, span))
             )
-            if target is not None and not date_statement:
+            # `Case = 3` is a Select arm, which the VBE reads as `Case Is = 3` (XLIDE
+            # issue #1732, measured in the same four hosts). It assigns nothing.
+            case_comparison = (
+                scalar_target is not None
+                and scalar_target[0].lower() == "case"
+                and not _starts_with_let(statement_tokens(source, span))
+            )
+            if target is not None and not date_statement and not case_comparison:
                 report(
                     target[0], target[1], "assigning to it", BareIdentifierContext.ASSIGNMENT_TARGET
                 )

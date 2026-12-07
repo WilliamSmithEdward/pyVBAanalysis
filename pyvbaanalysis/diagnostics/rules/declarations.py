@@ -97,7 +97,7 @@ from ..walker import (
     token_text,
     top_level_operator_index,
 )
-from .expressions import juxtaposed_value_index
+from .expressions import incomplete_expression, juxtaposed_value_index
 from .shared import (
     DEFTYPE_KEYWORDS,
     NameTokenHit,
@@ -1616,6 +1616,17 @@ def check_unexpected_declaration_tokens(source: str, mod: ModuleNode, activity: 
                     f"compile error: {junk.error if junk.error is not None else error}.",
                     junk.span,
                 )
+            else:
+                inspect_expressions(decl.span, error if error == "Syntax error" else "Expected: expression")
+
+    # A Const's value, an array's bound or an Optional's default that ends at an
+    # operator or starts with one, `Const K = 1 +`, `Dim a(1 To 3 *)` (XLIDE issue
+    # #1732, measured in Excel, Word, PowerPoint and Access 16.0): "Syntax error"
+    # in a procedure, "Expected: expression" at module level.
+    def inspect_expressions(span: Span, error: str) -> None:
+        missing = incomplete_expression(statement_tokens(source, span), span.start)
+        if missing is not None:
+            push("unexpectedDeclarationToken", f"{missing[1]} This is a VBE compile error: {error}.", missing[0])
 
     first_procedure = next((m for m in mod.members if isinstance(m, ProcedureNode)), None)
     for member in active_module_members(mod, activity):
@@ -1636,6 +1647,7 @@ def check_unexpected_declaration_tokens(source: str, mod: ModuleNode, activity: 
             for param in member.params:
                 if _parameter_array_as_type_syntax_hit(source, param) is None:
                     inspect(param.span, True)
+                inspect_expressions(param.span, "Expected: expression")
             fixed_result = _fixed_length_string_result(source, member)
             if fixed_result is not None:
                 kind = "Property Get" if member.proc_kind is ProcKind.PROPERTY_GET else "Function"
