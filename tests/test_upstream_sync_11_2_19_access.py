@@ -213,3 +213,66 @@ def test_measured_constant_fixture(raw: dict[str, Any]) -> None:
     # and Word declares emptyenum in two hidden enumerations.
     if raw["expected"] == "accepted":
         assert _error_codes(raw["modules"], raw.get("host") or "excel", raw["id"]) == []
+
+
+# e0f9a2c0: an Access control goes into a Control (accessControlAsControl1750.test.ts).
+
+
+def _control_errors(body: list[str], declarations: tuple[str, ...] = ()) -> list[str]:
+    source = "\r\n".join(
+        [
+            "Option Explicit",
+            "",
+            "Private Sub Take(ByVal c As Control)",
+            "End Sub",
+            "",
+            *declarations,
+            "Public Sub Main()",
+            *(f"    {line}" for line in body),
+            "End Sub",
+            "",
+        ]
+    )
+    return [
+        f"{d.code}: {d.message}"
+        for d in _diagnostics([{"name": "Module1", "type": "standard", "source": source}], "access")
+        if d.severity is DiagnosticSeverity.ERROR
+    ]
+
+
+# Every control class Access created and measured, as its library spells it.
+_CONTROL_CLASSES = [
+    "Label", "Rectangle", "Line", "Image", "CommandButton", "OptionButton", "CheckBox",
+    "OptionGroup", "BoundObjectFrame", "TextBox", "ListBox", "ComboBox", "SubForm",
+    "SubReport", "ObjectFrame", "PageBreak", "CustomControl", "ToggleButton", "TabControl", "Attachment",
+    "WebBrowserControl", "NavigationControl", "NavigationButton", "Chart", "Edge", "Page",
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("cls", _CONTROL_CLASSES)
+def test_access_control_passes_to_a_control_parameter(cls: str) -> None:
+    declarations = (f"Private Function Make{cls}() As {cls}", "End Function", "")
+    assert _control_errors([f"Take Make{cls}"], declarations) == []
+
+
+@pytest.mark.parametrize("cls", _CONTROL_CLASSES)
+def test_access_control_sets_into_a_control_and_back(cls: str) -> None:
+    assert _control_errors([f"Dim x As {cls}", "Dim c As Control", "Set c = x", "Set x = c"]) == []
+
+
+def test_access_qualified_control_takes_a_control() -> None:
+    assert _control_errors(["Dim t As TextBox", "Dim c As Access.Control", "Set c = t"]) == []
+
+
+def test_access_control_class_still_refuses_another() -> None:
+    found = _control_errors(["Dim t As TextBox", "Dim l As ListBox", "Set l = t"])
+    assert len(found) == 1
+    assert re.match(r"^assignment-object-type-mismatch: .*Run-time error '13'", found[0])
+
+
+@pytest.mark.parametrize("cls", ["Form", "Report", "Section"])
+def test_access_non_control_still_refused_as_control(cls: str) -> None:
+    declarations = (f"Private Function Make{cls}() As {cls}", "End Function", "")
+    found = _control_errors([f"Take Make{cls}"], declarations)
+    assert len(found) == 1
+    assert found[0].startswith("argument-type-mismatch: ")
