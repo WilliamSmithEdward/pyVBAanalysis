@@ -229,3 +229,123 @@ def test_statement_after_one_line_if_else_is_no_print_list(line: str) -> None:
 def test_statement_keyword_inside_print_list_is_still_refused() -> None:
     found = analyze_module(_procedure("If False Then Debug.Print Set Else n = 2"), AnalyzeModuleOptions(module_name="M"))
     assert "reserved-keyword-in-expression" in [d.code for d in found]
+
+
+# e980c3eb: five findings agree with the VBE (findings1726.test.ts, its
+# issue1726.json fixture). The mismatched-end-keyword cases belong to the
+# editor's structural layer, which the port does not have, and the fixes are
+# out of scope.
+
+_HELPERS_1726 = (
+    "Option Explicit\r\nPrivate Sub Helper(ByVal a As Long, ByVal b As Long)\r\nEnd Sub\r\n"
+    "Private Function Twice(ByVal a As Long, Optional ByVal b As Long) As Long\r\nEnd Function\r\n"
+    "Public Sub XlideOracleEntry()\r\n    Dim n As Long\r\n"
+)
+
+
+def _analyze_1726(source: str) -> list[Any]:
+    options = AnalyzeModuleOptions(
+        module_name="XlideOracleModule", module_kind=ModuleSymbolKind.STANDARD, known_identifiers=frozenset()
+    )
+    return analyze_module(source, options)
+
+
+def _error_codes_1726(source: str) -> list[str]:
+    return [d.code for d in _analyze_1726(source) if d.severity is DiagnosticSeverity.ERROR]
+
+
+def _body_1726(*lines: str) -> str:
+    return _HELPERS_1726 + "".join(f"{line}\r\n" for line in lines) + "End Sub\r\n"
+
+
+_CASES_1726 = {
+    "if_call_noparens": (["    If True Then Call Helper 1, 2"], "call-requires-parens"),
+    "if_else_call_noparens": (["    If True Then n = 1 Else Call Helper 1, 2"], "call-requires-parens"),
+    "if_call_noparens_then_else": (["    If True Then Call Helper 1, 2 Else n = 1"], "call-requires-parens"),
+    "colon_call_noparens": (["    Call Helper 1, 2: n = 1"], "call-requires-parens"),
+    "if_expr_noparens": (["    If True Then n = Twice 3"], "expression-call-requires-parens"),
+    "if_else_expr_noparens": (["    If True Then n = 1 Else n = Twice 3"], "expression-call-requires-parens"),
+    "if_expr_noparens_then_else": (["    If True Then n = Twice 3, 4 Else n = 1"], "expression-call-requires-parens"),
+    "if_condition_noparens": (["    If Twice 3 > 2 Then", "    End If"], "expression-call-requires-parens"),
+    "if_condition_noparens_one_line": (["    If Twice 3 > 2 Then n = 1"], "expression-call-requires-parens"),
+    "elseif_condition_noparens": (
+        ["    If n = 1 Then", "    ElseIf Twice 3 > 2 Then", "    End If"],
+        "expression-call-requires-parens",
+    ),
+    "do_while_condition_noparens": (["    Do While Twice 3 > 2", "    Loop"], "expression-call-requires-parens"),
+    "do_until_condition_noparens": (["    Do Until Twice 3 > 2", "    Loop"], "expression-call-requires-parens"),
+    "loop_while_condition_noparens": (["    Do", "    Loop While Twice 3 > 2"], "expression-call-requires-parens"),
+    "loop_until_condition_noparens": (["    Do", "    Loop Until Twice 3 > 2"], "expression-call-requires-parens"),
+    "while_condition_noparens": (["    While Twice 3 > 2", "    Wend"], "expression-call-requires-parens"),
+    "if_beep_parens": (["    If True Then Beep()"], "call-statement-forbids-parens"),
+    "if_else_beep_parens": (["    If True Then n = 1 Else Beep()"], "call-statement-forbids-parens"),
+    "if_doevents_parens": (["    If True Then DoEvents()"], "call-statement-forbids-parens"),
+    "if_condition_parens_ok": (["    If Twice(3) > 2 Then", "    End If"], ""),
+    "if_call_parens_ok": (["    If True Then Call Helper(1, 2)"], ""),
+    "if_beep_ok": (["    If True Then Beep"], ""),
+    "if_function_then_operator_ok": (["    If Twice(1) - 1 > 0 And Not Twice(2) = 3 Then n = 1"], ""),
+}
+
+
+@pytest.mark.parametrize("case_id", list(_CASES_1726))
+@pytest.mark.parametrize("eol", ["\r\n", "\n"])
+def test_finding_agrees_with_the_vbe(case_id: str, eol: str) -> None:
+    lines, code = _CASES_1726[case_id]
+    source = _body_1726(*lines).replace("\r\n", eol)
+    found = _analyze_1726(source)
+    errors = [d for d in found if d.severity is DiagnosticSeverity.ERROR]
+    assert bool(errors) == bool(code)
+    if code:
+        assert any(d.code == code for d in errors)
+
+
+def test_call_that_needs_parentheses_is_that_rule_alone() -> None:
+    # argument-count used to stand in for it inside a one-line If, and to say
+    # "Argument not optional" beside it on a line of its own.
+    for case_id in ["if_call_noparens", "if_else_call_noparens", "colon_call_noparens"]:
+        assert _error_codes_1726(_body_1726(*_CASES_1726[case_id][0])) == ["call-requires-parens"], case_id
+    for case_id in ["if_expr_noparens", "if_else_expr_noparens", "if_condition_noparens", "while_condition_noparens"]:
+        assert _error_codes_1726(_body_1726(*_CASES_1726[case_id][0])) == ["expression-call-requires-parens"], case_id
+
+
+def test_name_declared_in_both_arms_and_never_used_is_unused() -> None:
+    both_arms = (
+        "Option Explicit\r\nPublic Sub XlideOracleEntry()\r\n#If VBA7 Then\r\n    Dim spare As LongPtr\r\n"
+        "#Else\r\n    Dim spare As Long\r\n#End If\r\nEnd Sub\r\n"
+    )
+    codes = [d.code for d in _analyze_1726(both_arms)]
+    assert "unused-variable" in codes
+    assert "variable-never-read" not in codes
+    # Assigned in the arm that compiles, it is still never read.
+    assigned = "\n".join(
+        ["Option Explicit", "Public Sub Main()", "#If VBA7 Then", "    Dim spare As LongPtr", "#Else",
+         "    Dim spare As Long", "#End If", "    spare = 1", "End Sub", ""]
+    )
+    assert "variable-never-read" in [d.code for d in _analyze_1726(assigned)]
+    # The same at module level.
+    module_level = "\n".join(
+        ["Option Explicit", "#If VBA7 Then", "Private spare As LongPtr", "#Else", "Private spare As Long", "#End If", ""]
+    )
+    codes = [d.code for d in _analyze_1726(module_level)]
+    assert "unused-variable" in codes
+    assert "variable-never-read" not in codes
+
+
+def test_block_header_inside_inactive_if_arm_is_left_alone() -> None:
+    source = "\n".join(
+        ["Option Explicit", "Private Function Twice(ByVal a As Long) As Long", "End Function", "Public Sub Main()",
+         "#If Mac Then", "    If Twice 3 > 2 Then", "    End If", "#End If", "End Sub", ""]
+    )
+    assert _error_codes_1726(source) == []
+
+
+# tooFewArguments.test.ts: a Call with its arguments outside parentheses in a
+# one-line If's branch is call-requires-parens, as on a line of its own.
+
+
+@pytest.mark.parametrize("line", ['If v Then Call MsgBox "hello"', 'If v Then v = 1 Else Call MsgBox "hello"'])
+def test_branch_call_outside_parentheses_is_call_requires_parens(line: str) -> None:
+    source = f"Option Explicit\nPublic Sub Main()\n    Dim v As Variant\n    {line}\nEnd Sub\n"
+    found = analyze_module(source, AnalyzeModuleOptions(module_name="M", module_kind=ModuleSymbolKind.STANDARD))
+    assert [d.code for d in found if d.code == "argument-count"] == []
+    assert [d.code for d in found if d.severity is DiagnosticSeverity.ERROR] == ["call-requires-parens"]

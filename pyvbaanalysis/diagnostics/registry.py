@@ -1021,7 +1021,7 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     DiagnosticRuleEntry(
         name="expressionCallParens",
         procedure_statements=lambda ctx, push: check_expression_call_parens(
-            ctx.source, ctx.symbols, ctx.opts.project_procedures, ctx.opts.project_visible_symbols, push
+            ctx.source, ctx.symbols, ctx.opts.project_procedures, ctx.opts.project_visible_symbols, push, ctx.activity
         ),
     ),
     DiagnosticRuleEntry(

@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Container, Mapping, Sequence
+from collections.abc import Callable, Container, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
@@ -90,6 +90,7 @@ from ..callable_signatures import (
     source_name_scope_for,
 )
 from ..argument_inference import nonnumeric_string_arithmetic_operand
+from ..block_headers import block_header_statements
 from ..condition_value import ConditionFacts, condition_value
 from ..const_expr import (
     collect_module_literal_integer_constants,
@@ -111,6 +112,7 @@ from ..walker import (
     block_footer_line_span,
     block_header_line_span,
     first_executable_token_index,
+    is_inactive_node,
     raw_expression_tokens,
     statement_and_branch_spans,
     token_name,
@@ -1689,8 +1691,10 @@ def check_call_parens(
     def factory(member: ProcedureNode) -> Callable[[LeafStatementNode], None] | None:
         source_names = source_name_scope_for(symbols, member, project_visible_symbols)
 
-        def visitor(stmt: LeafStatementNode) -> None:
-            invalid_target = _invalid_explicit_call_target(source, stmt.span, module_signatures, source_names)
+        # A one-line If is one statement that carries others: each is a call
+        # statement of its own (XLIDE issue #1726).
+        def check(stmt_span: Span) -> None:
+            invalid_target = _invalid_explicit_call_target(source, stmt_span, module_signatures, source_names)
             if invalid_target is not None:
                 name, span = invalid_target
                 push(
@@ -1699,7 +1703,7 @@ def check_call_parens(
                     span,
                 )
                 return
-            at = explicit_call_statement_argument_without_parens(source, stmt.span)
+            at = explicit_call_statement_argument_without_parens(source, stmt_span)
             if at is not None:
                 push(
                     "callRequiresParens",
@@ -1707,7 +1711,7 @@ def check_call_parens(
                     at,
                 )
             bare = _implicit_parenthesized_bare_callable_call(
-                source, stmt.span, module_signatures, source_names
+                source, stmt_span, module_signatures, source_names
             )
             if bare is not None:
                 name, span = bare
@@ -1717,7 +1721,7 @@ def check_call_parens(
                     span,
                 )
             multi_arg = _implicit_parenthesized_multi_arg_call(
-                source, stmt.span, module_signatures, source_names
+                source, stmt_span, module_signatures, source_names
             )
             if multi_arg is not None:
                 name, span = multi_arg
@@ -1728,7 +1732,7 @@ def check_call_parens(
                     f"VBA rejects this form as a compile error.",
                     span,
                 )
-            implicit = _implicit_parenthesized_member_call(source, stmt.span, member_ctx)
+            implicit = _implicit_parenthesized_member_call(source, stmt_span, member_ctx)
             if implicit is not None:
                 _name, span = implicit
                 push(
@@ -1737,6 +1741,11 @@ def check_call_parens(
                     "they are prefixed with Call or used in an expression.",
                     span,
                 )
+
+        def visitor(stmt: LeafStatementNode) -> None:
+            check(stmt.span)
+            for branch in (stmt.single_line_if_branches or ()) if isinstance(stmt, StatementNode) else ():
+                check(branch)
 
         return visitor
 
@@ -1857,6 +1866,7 @@ def check_expression_call_parens(
     project_procedures: Mapping[str, Sequence[VbaProcedureSignature]] | None,
     project_visible_symbols: Sequence[VbaSymbol] | None,
     push: PushFn,
+    activity: ConditionalActivityTracker | None = None,
 ) -> ProcedureStatementVisitor:
     """A Function used inside an expression must parenthesize its argument list."""
     bare, qualified = _expression_callable_function_names(symbols, project_procedures)
@@ -1864,8 +1874,8 @@ def check_expression_call_parens(
     def factory(member: ProcedureNode) -> Callable[[LeafStatementNode], None] | None:
         source_names = source_name_scope_for(symbols, member, project_visible_symbols)
 
-        def visitor(stmt: LeafStatementNode) -> None:
-            hit = _parenless_expression_call(source, stmt.span, bare, qualified, source_names)
+        def check(stmt_span: Span) -> None:
+            hit = _parenless_expression_call(source, stmt_span, bare, qualified, source_names)
             if hit is not None:
                 name, span = hit
                 push(
@@ -1874,6 +1884,33 @@ def check_expression_call_parens(
                     f"parentheses: use '{name}(...)'.",
                     span,
                 )
+
+        # A block's own line tests a condition too, and the statement walk does
+        # not reach it: `If Twice 3 > 2 Then`, `Do While Twice 3 > 2`, `Loop Until
+        # Twice 3` (XLIDE issue #1726). An ElseIf line is a statement of the walk
+        # already. Upstream recurses; this walks pre-order on an explicit stack.
+        stack: list[Iterator[BodyNode]] = [iter(member.body)]
+        while stack:
+            node = next(stack[-1], None)
+            if node is None:
+                stack.pop()
+                continue
+            body = getattr(node, "body", None)
+            if is_leaf_statement(node) or body is None or is_inactive_node(activity, node):
+                continue
+            if isinstance(node, IfBlockNode) and node.branches:
+                check(node.branches[0].header_span)
+            before, after = block_header_statements(source, node)
+            for line in (before, after):
+                if line is not None:
+                    check(line.span)
+            stack.append(iter(body))
+
+        def visitor(stmt: LeafStatementNode) -> None:
+            # A one-line If's condition, then each statement it carries (issue #1726).
+            check(stmt.span)
+            for branch in (stmt.single_line_if_branches or ()) if isinstance(stmt, StatementNode) else ():
+                check(branch)
 
         return visitor
 
@@ -1907,12 +1944,20 @@ def _parenless_expression_call(
     source_names: SourceNameScope | None,
 ) -> tuple[str, Span] | None:
     toks = statement_tokens(source, span)
-    if not toks or _is_non_assignment_statement_leader(_statement_head_word(toks)):
+    if not toks:
         return None
-    eq = top_level_operator_index(toks, "=")
-    if eq < 0:
-        return None
-    for i in range(eq + 1, len(toks) - 1):
+    end = len(toks)
+    condition = _condition_token_range(toks)
+    if condition is not None:
+        eq = condition[0] - 1
+        end = condition[1]
+    else:
+        if _is_non_assignment_statement_leader(_statement_head_word(toks)):
+            return None
+        eq = top_level_operator_index(toks, "=")
+        if eq < 0:
+            return None
+    for i in range(eq + 1, end - 1):
         tok = toks[i]
         name = token_name(tok)
         if not name or not _is_expression_callable_at(toks, i, name, bare, qualified, source_names):
@@ -1922,12 +1967,38 @@ def _parenless_expression_call(
             if not qualifier or qualified_procedure_key(qualifier, name) not in qualified:
                 continue  # object member calls need receiver typing
         nxt = toks[i + 1]
-        if not _is_parenless_argument_start(nxt):
+        if not is_parenless_argument_start(nxt):
             continue
         gap = source[span.start + tok.end : span.start + nxt.start]
         if not any(c.isspace() for c in gap):
             continue
         return (name, Span(span.start + tok.start, span.start + tok.end))
+    return None
+
+
+def _condition_token_range(toks: Sequence[VbaToken]) -> tuple[int, int] | None:
+    """Port of conditionTokenRange: the tokens of the condition a statement tests,
+    as (from, to), which is an expression as an assignment's value is: after If or
+    ElseIf up to Then, after While, and after Do or Loop with While or Until (XLIDE
+    issue #1726). `If Twice 3 > 2 Then` is a Syntax error in the VBE as `n = Twice
+    3` is."""
+    first = first_executable_token_index(toks)
+    lead = token_text(toks[first] if first < len(toks) else None)
+    if lead in ("if", "elseif"):
+        then = next(
+            (
+                i
+                for i in range(first + 1, len(toks))
+                if toks[i].kind is TokenKind.KEYWORD and token_text(toks[i]) == "then"
+            ),
+            -1,
+        )
+        return (first + 1, len(toks) if then < 0 else then)
+    if lead == "while":
+        return (first + 1, len(toks))
+    following = token_text(toks[first + 1] if first + 1 < len(toks) else None)
+    if lead in ("do", "loop") and following in ("while", "until"):
+        return (first + 2, len(toks))
     return None
 
 
@@ -1960,7 +2031,7 @@ _NON_ASSIGNMENT_LEADERS = frozenset(
 )
 
 
-def _is_parenless_argument_start(tok: VbaToken | None) -> bool:
+def is_parenless_argument_start(tok: VbaToken | None) -> bool:
     if tok is None:
         return False
     if tok.kind in (

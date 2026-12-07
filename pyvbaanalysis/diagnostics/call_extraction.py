@@ -646,21 +646,10 @@ def validate_arity(
         return
     if n < required or n > maximum:
         # `Call MsgBox "hello"`: an explicit Call with its arguments outside
-        # parentheses is a Syntax error, whatever the count. As a statement of its
-        # own call-requires-parens reports it. In a one-line If's branch, where
-        # that rule does not run, it is reported here when its count is short
-        # too; a branch Call to a procedure with no required parameter, or to a
-        # member, goes unreported, as before (XLIDE #1667).
-        outside = _call_arguments_outside_parentheses(source, call) if call.explicit_call and n == 0 else None
-        if outside == "statement":
-            return
-        if outside == "branch":
-            push(
-                "argumentCount",
-                f"The Call to '{display_name}' gives its arguments outside parentheses. This is a "
-                "VBE compile error: Syntax error.",
-                call.name_span,
-            )
+        # parentheses is a Syntax error, whatever the count, and
+        # call-requires-parens reports it, as a statement of its own and in a
+        # one-line If's branch (XLIDE issue #1726).
+        if call.explicit_call and n == 0 and _call_arguments_outside_parentheses(source, call):
             return
         missing_param = params[n] if n < required else None
         # Too few is "Argument not optional", except for the VBA functions the VBE

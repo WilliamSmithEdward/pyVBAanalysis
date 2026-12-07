@@ -64,6 +64,7 @@ from ..walker import (
 )
 # Upstream exports these from assignments.ts for this rule (XLIDE #1666).
 from .assignments import _late_bound_receiver, _member_assignment_target
+from .expressions import is_parenless_argument_start
 
 def _untyped_assignment_target(
     source: str,
@@ -452,6 +453,11 @@ def _check_procedure(
                     and target is not None
                     and i > eq
                     and (_raw_at(toks, i + 1) or "") not in ("(", ".", "!", ":=")
+                    # `n = Twice 3` gives its argument outside parentheses, a Syntax
+                    # error that expression-call-requires-parens reports (XLIDE #1726).
+                    and not (
+                        is_parenless_argument_start(_at(toks, i + 1)) and toks[i + 1].start > toks[i].end
+                    )
                     and (
                         _raw_at(toks, i - 1) != "."
                         or (qualifier == home and _raw_at(toks, i - 3) != ".")

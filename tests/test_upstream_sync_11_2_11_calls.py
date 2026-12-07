@@ -736,6 +736,14 @@ def test_1667_fixture_gets_the_vbe_message(raw: dict) -> None:
     assert match is not None
     vbe = match.group(1)
     messages = _argument_messages(raw["modules"], raw["host"])
+    # A Call with its arguments outside parentheses in a one-line If's branch is
+    # call-requires-parens, as it is on a line of its own (XLIDE issue #1726).
+    if "_branch_call_" in raw["id"]:
+        assert vbe == "Syntax error"
+        assert messages == []
+        found = _project_findings(raw["modules"], raw["host"], True)
+        assert [d.code for d in found if d.severity.value == "error"] == ["call-requires-parens"]
+        return
     assert len(messages) == 1
     if vbe.startswith("Wrong number of arguments"):
         assert messages[0].startswith("Wrong number of arguments to ")
@@ -776,9 +784,9 @@ def test_1667_a_continued_mid_statement_is_a_syntax_error() -> None:
 def test_1667_an_explicit_call_without_parentheses() -> None:
     assert _argument_messages(_short_procedure('Call MsgBox "hello"')) == []
     assert _argument_messages(_short_procedure('Call MsgBox  "hello"')) == []
-    branch_call = "The Call to 'MsgBox' gives its arguments outside parentheses. This is a VBE compile error: Syntax error."
-    assert _argument_messages(_short_procedure('If v Then Call MsgBox "hello"')) == [branch_call]
-    assert _argument_messages(_short_procedure('If v Then v = 1 Else Call MsgBox "hello"')) == [branch_call]
+    # In a one-line If's branch it is call-requires-parens's too (XLIDE issue #1726).
+    assert _argument_messages(_short_procedure('If v Then Call MsgBox "hello"')) == []
+    assert _argument_messages(_short_procedure('If v Then v = 1 Else Call MsgBox "hello"')) == []
     found = _project_findings(_short_procedure('Call MsgBox "hello"'))
     assert [d.code for d in found if d.severity.value == "error"] == ["call-requires-parens"]
 
