@@ -1,11 +1,11 @@
 {
   "sourceRepo": "WilliamSmithEdward/xlide_vscode",
-  "xlideVersion": "11.2.11",
-  "xlideCommit": "ec9c8a4343653d023b509304f70791a8e67a897b",
+  "xlideVersion": "11.2.19",
+  "xlideCommit": "b3f91bd40e45b1f08afb66438ed316c701380ddd",
   "files": {
     "vbe_oracle_cases.json": {
-      "sha256": "09b6cd6feb75477731b9673f45555ee502ec15da35b37f97445f6dd2ba639da1",
-      "bytes": 13925749
+      "sha256": "156e284a96940bad132a18e65d46d45a642950ce5c71c851cd12e67ee6683acd",
+      "bytes": 16515131
     },
     "diagnostic_influence_audit.json": {
       "sha256": "12902ccdcc2f110c89d2b15ac79233f9633c42823460ace0a4877c19efa71bdf",
@@ -16,7 +16,7 @@
       "bytes": 92806
     }
   },
-  "oracleCaseCount": 17975,
+  "oracleCaseCount": 20931,
   "diagnosticCodeCount": 230,
   "diagnosticCodes": [
     "addressof-misuse",
