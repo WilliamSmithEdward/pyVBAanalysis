@@ -313,9 +313,12 @@ def test_member_children_itself_lacks_still_reports() -> None:
 
 # b3d7e409: what a hunt over the Access surfaces turned up (accessSurfaceHunt.test.ts).
 
+# 12535d65 widened the measured set with a second sweep: report events, a form's
+# members, DoCmd, TempVars, DAO and Forms in a standard module, and the drawing
+# forms through a late-bound Object in Excel, Word and PowerPoint.
 _HUNT_RE = re.compile(
-    r"^(access_report_drawing_|access_form_drawing_|access_form_default_member_"
-    r"|access_no_office_reference_|\w+_property_arguments_)"
+    r"^(access_report_drawing_|access_report_event_|access_form_|access_module_"
+    r"|access_no_office_reference_|\w+_object_drawing_|\w+_property_arguments_)"
 )
 _HUNT_CASES = [raw for raw in _RAW_CASES.values() if _HUNT_RE.match(raw["id"])]
 
@@ -331,14 +334,11 @@ def _compile_errors(raw: dict[str, Any]) -> list[str]:
     ]
 
 
-# The vendored corpus is 11.2.19's: the next commit (12535d65) measured and fixed
-# this one.
-_HUNT_FIXED_LATER = frozenset({"access_report_drawing_circle_center_only"})
+def test_hunt_has_every_measured_case() -> None:
+    assert len(_HUNT_CASES) == 159
 
 
 @pytest.mark.parametrize("raw", _HUNT_CASES, ids=[raw["id"] for raw in _HUNT_CASES])
 def test_hunt_error_exactly_where_the_host_refuses(raw: dict[str, Any]) -> None:
-    if raw["id"] in _HUNT_FIXED_LATER:
-        pytest.skip("fixed by 12535d65")
     found = _compile_errors(raw)
     assert (len(found) > 0) == (raw["expected"] == "rejected"), "\n".join(found)

@@ -14,8 +14,9 @@ argument list:
 
 Through any object, `Me.`, a variable As Report or `Me.Report.`, as bare. Step and
 the B and BF flags name no variable. The VBE refuses `Me.Line (0, 0)` with no end,
-a flag other than B or BF, `Me.Circle 100, 50` with no parentheses, and any of them
-after a With block's bare dot, each a Syntax error (measured in Access 16.0 through
+a flag other than B or BF, `Me.Circle 100, 50` with no parentheses, `Me.Circle
+(1, 1)` with no radius, `Me.Scale (0, 0)` with one point, and any of them after a
+With block's bare dot, each a Syntax error (measured in Access 16.0 through
 the VBE oracle). The rules that read an argument list skip a statement this module
 recognises, and the malformed-statement rule reports the refused ones.
 """
@@ -225,6 +226,8 @@ def _read_shape(method: str, args: Sequence[VbaToken], qualified: bool) -> _Shap
         if not args:
             return (words, None) if qualified else None
         first = _read_point(args, 0, words)
+        if first == len(args):
+            return words, f"Scale takes two points, `(x1, y1)-(x2, y2)`, or none to reset. {_SYNTAX}"
         second = _read_point(args, first + 1, words) if first > 0 and _raw(args, first) == "-" else -1
         return (words, None) if second == len(args) else None
     if method in ("circle", "pset"):
@@ -236,6 +239,8 @@ def _read_shape(method: str, args: Sequence[VbaToken], qualified: bool) -> _Shap
                 return None
             display = "Circle" if method == "circle" else "PSet"
             return words, f"{display} takes its point in parentheses, `(x, y)` or `Step(x, y)`. {_SYNTAX}"
+        if method == "circle" and end == len(args):
+            return words, f"Circle takes a radius after its center: `(x, y), radius`. {_SYNTAX}"
         return (words, None) if _trailing_slots(args, end) is not None else None
     # line
     at = 0
