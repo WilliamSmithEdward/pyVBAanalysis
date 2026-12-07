@@ -19,13 +19,18 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 
-from ...completion.member_access import MemberCompletionContext, resolve_exact_member_completion
+from ...completion.member_access import (
+    MemberCompletionContext,
+    MemberCompletionEntry,
+    resolve_exact_member_completion,
+)
 from ...host.host_model import (
     HostObjectModel,
     application_member_names,
     get_host_members,
     resolve_host_global_member,
 )
+from ...host.host_property_arguments import HOST_PROPERTY_ARGUMENTS
 from ...host.stdole_library import STDOLE_FUNCTION_SIGNATURES, STDOLE_MEASURED_HOSTS
 from ...lexer.keyword_table import is_reserved_identifier
 from ...lexer.token_helpers import split_top_level_token_groups
@@ -44,6 +49,7 @@ from ..call_extraction import (
     validate_arity,
 )
 from ..callable_signatures import (
+    BoundMemberCall,
     SourceNameScope,
     bare_callable_source_shadowed,
     callable_type_signatures_for,
@@ -58,6 +64,7 @@ from ..callable_signatures import (
     unique_project_type_signatures,
 )
 from ..context import PushFn, statement_tokens
+from ..drawing_forms import drawing_forms
 from ..model import VbaDiagnosticData
 from ..walker import (
     ProcedureStatementVisitor,
@@ -135,7 +142,7 @@ def check_argument_count(
                     continue
                 if _call_target_span_key(
                     member_call.call
-                ) in project_qualified_call_spans or _takes_print_list(member_call.signature):
+                ) in project_qualified_call_spans or _takes_own_form(source, member_call):
                     continue
                 validate_arity(source, member_call.signature, member_call.call, push)
             # A single-line If is one statement, so a CALL STATEMENT it carries,
@@ -163,7 +170,7 @@ def check_argument_count(
                         continue
                     if _call_target_span_key(
                         member_call.call
-                    ) in project_qualified_call_spans or _takes_print_list(member_call.signature):
+                    ) in project_qualified_call_spans or _takes_own_form(source, member_call):
                         continue
                     validate_arity(source, member_call.signature, member_call.call, push)
 
@@ -216,6 +223,12 @@ def _module_object_binds(lower: str, ctx: MemberCompletionContext) -> bool:
 
 _SCALAR_TYPES: frozenset[str] = frozenset(
     {"long", "integer", "byte", "double", "single", "currency", "boolean", "longlong"}
+)
+
+# The names of the host properties that take arguments, so no other member is
+# resolved for them.
+_ARGUMENT_PROPERTY_NAMES: frozenset[str] = frozenset(
+    key[key.rfind(".") + 1 :] for key in HOST_PROPERTY_ARGUMENTS
 )
 
 
@@ -293,6 +306,14 @@ def _check_unmodelled_arity(
             # `Echo`, `SetOption "a"`, `v = DLookup`: a bare app-object method
             # written without parentheses takes its arguments all the same
             # (XLIDE issue #1735, measured in Excel, Word and Access 16.0).
+            # `l.Selected` leaves out the row its library requires: Argument not
+            # optional (measured in Excel, Word, PowerPoint and Access 16.0).
+            if member and next_lower not in (".", "!") and lower in _ARGUMENT_PROPERTY_NAMES:
+                required_signature = _host_property_signature(
+                    resolve_exact_member_completion(source, name, span.start + tok.end, member_ctx)
+                )
+                if required_signature:
+                    validate(required_signature, name, i, [])
             if (
                 member
                 or raw_at(i - 1) == "!"
@@ -346,25 +367,40 @@ def _check_unmodelled_arity(
             if signature and global_slots is not None:
                 validate(signature, name, i, global_slots)
             continue
-        # `Sheets.Count(1)`: a host property that holds a number takes no argument.
+        # `Sheets.Count(1)`: a host property that holds a number takes no
+        # argument, unless its library gives it some. `l.Selected(0)` compiles,
+        # and `l.Selected(0, 1)` is Wrong number of arguments.
         if member:
-            resolved = resolve_exact_member_completion(source, name, span.start + tok.end, member_ctx)
-            declared = resolved.declared_type if resolved is not None else None
-            value_type = normalize_type(
-                declared if declared is not None else resolved.returns if resolved is not None else None
+            property_signature = _host_property_signature(
+                resolve_exact_member_completion(source, name, span.start + tok.end, member_ctx)
             )
             member_slots = arguments_at(i + 1)
-            if (
-                resolved is not None
-                and resolved.kind == "property"
-                and not resolved.signature
-                and resolved.definitions is None
-                and resolved.let_accessor is None
-                and value_type
-                and value_type in _SCALAR_TYPES
-                and member_slots
-            ):
-                validate(f"{resolved.name}()", name, i, member_slots)
+            if property_signature and member_slots:
+                validate(property_signature, name, i, member_slots)
+
+
+def _host_property_signature(resolved: MemberCompletionEntry | None) -> str | None:
+    """What a host property that holds a number takes: the arguments its library
+    gives it, `Selected(lRow As Long) As Long` on a ListBox, and otherwise none.
+    The models list every property with no parameters."""
+    if (
+        resolved is None
+        or resolved.kind != "property"
+        or resolved.signature
+        or resolved.definitions is not None
+        or resolved.let_accessor is not None
+    ):
+        return None
+    value_type = normalize_type(resolved.declared_type if resolved.declared_type is not None else resolved.returns)
+    if not value_type or value_type not in _SCALAR_TYPES:
+        return None
+    return HOST_PROPERTY_ARGUMENTS.get(f"{resolved.owner}.{resolved.name}".lower()) or f"{resolved.name}()"
+
+
+def _takes_own_form(source: str, member_call: BoundMemberCall) -> bool:
+    """A drawing method called in its special form, `Me.Line (0, 0)-(1, 1), , B`,
+    which is no argument list (drawing_forms.py), or a Print list."""
+    return _takes_print_list(member_call.signature) or member_call.call.name_span.start in drawing_forms(source)
 
 
 def _takes_print_list(signature: CallableTypeSignature) -> bool:

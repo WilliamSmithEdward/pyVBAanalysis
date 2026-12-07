@@ -14,7 +14,8 @@ from oracle_support import _DEFAULT_DOCUMENT_MODULES, _RAW_CASES, oracle_module_
 
 from pyvbaanalysis import analyze_module, analyze_module_options_for
 from pyvbaanalysis.conditional import ConditionalCompilationEnvironment
-from pyvbaanalysis.diagnostics.model import DiagnosticSeverity
+from pyvbaanalysis.diagnostics.model import DiagnosticEvidenceKind, DiagnosticSeverity
+from pyvbaanalysis.diagnostics.rule_metadata import diagnostic_metadata_for_code
 from pyvbaanalysis.host.host_model import get_host_global_members, resolve_host_constant
 from pyvbaanalysis.host.host_registry import host_object_model_for_tokens
 from pyvbaanalysis.symbols import ProjectIndex
@@ -308,3 +309,36 @@ def test_indexed_children_item_is_late_bound(declaration: str, line: str) -> Non
 
 def test_member_children_itself_lacks_still_reports() -> None:
     assert "Caption" in "\n".join(_children_errors("c As Control", "Debug.Print c.Controls.Caption"))
+
+
+# b3d7e409: what a hunt over the Access surfaces turned up (accessSurfaceHunt.test.ts).
+
+_HUNT_RE = re.compile(
+    r"^(access_report_drawing_|access_form_drawing_|access_form_default_member_"
+    r"|access_no_office_reference_|\w+_property_arguments_)"
+)
+_HUNT_CASES = [raw for raw in _RAW_CASES.values() if _HUNT_RE.match(raw["id"])]
+
+
+def _compile_errors(raw: dict[str, Any]) -> list[str]:
+    """The compile errors the analyzer finds in the case's project, as the extension
+    would."""
+    return [
+        f"{d.code}: {d.message}"
+        for d in _diagnostics(raw["modules"], raw.get("host") or "excel", raw["id"])
+        if (meta := diagnostic_metadata_for_code(d.code)) is not None
+        and meta.diagnostic_kind is DiagnosticEvidenceKind.COMPILE_ERROR
+    ]
+
+
+# The vendored corpus is 11.2.19's: the next commit (12535d65) measured and fixed
+# this one.
+_HUNT_FIXED_LATER = frozenset({"access_report_drawing_circle_center_only"})
+
+
+@pytest.mark.parametrize("raw", _HUNT_CASES, ids=[raw["id"] for raw in _HUNT_CASES])
+def test_hunt_error_exactly_where_the_host_refuses(raw: dict[str, Any]) -> None:
+    if raw["id"] in _HUNT_FIXED_LATER:
+        pytest.skip("fixed by 12535d65")
+    found = _compile_errors(raw)
+    assert (len(found) > 0) == (raw["expected"] == "rejected"), "\n".join(found)

@@ -387,6 +387,29 @@ def resolve_host_constant(name: str, model: HostObjectModel | None = None) -> Ho
     return _host_constant_index(_default(model)).get(name.lower())
 
 
+def office_library_unreferenced(referenced_libraries: Sequence[str] | None) -> bool:
+    """Whether a project's read references leave out the Office library. A new
+    Access database references VBA, Access, stdole and DAO only, and there
+    `msoTrue`, `MsoTriState.msoTrue`, `Office.msoTrue` and `Dim fd As FileDialog`
+    do not compile, while `Application.FileDialog(3).Title` does (measured in
+    Access 16.0). References not read judge nothing."""
+    return (
+        referenced_libraries is not None
+        and len(referenced_libraries) > 0
+        and not any(name.lower() == "office" for name in referenced_libraries)
+    )
+
+
+def is_office_library_value(name: str, model: HostObjectModel | None) -> bool:
+    """Whether a host enum, or a host constant by its enum, is the Office library's."""
+    enumeration = resolve_host_enum(name, model)
+    if enumeration is None:
+        constant = resolve_host_constant(name, model)
+        enumeration = resolve_host_enum((constant.get("type") if constant is not None else None) or "", model)
+    library = enumeration.get("library") if enumeration is not None else None
+    return library is not None and library.lower() == "office"
+
+
 def get_host_enums(model: HostObjectModel | None = None) -> list[HostEnum]:
     """The enumerations the host library declares, for type positions."""
     return list((_default(model).get("enums") or {}).values())

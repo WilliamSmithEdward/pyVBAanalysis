@@ -97,6 +97,7 @@ from ..const_expr import (
 )
 from ...runtime.vba_value_results import TYPEOF_KEYWORD_OPERANDS
 from ..context import PushFn, statement_tokens
+from ..drawing_forms import drawing_form_at
 from ..function_results import FunctionResult, function_integer_result, known_function_results
 from ..known_locals import KnownLocalValue
 from ..loop_counters import StatementCounters, check_each_counter_pass, loop_counters_at
@@ -1719,7 +1720,8 @@ def check_call_parens(
             multi_arg = _implicit_parenthesized_multi_arg_call(
                 source, stmt.span, module_signatures, source_names
             )
-            if multi_arg is not None:
+            # `Me.PSet (1, 1)` is a drawing method's point, no argument list.
+            if multi_arg is not None and drawing_form_at(source, multi_arg[1].start) is None:
                 name, span = multi_arg
                 push(
                     "callStatementMultiArgParens",
