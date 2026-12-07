@@ -89,7 +89,7 @@ const __RECORD_PROJECT_KEYS = [
 \t'projectTypes', 'implementedInterfaces', 'projectVisibleSymbols', 'knownNonTypeNames',
 \t'projectIntegerConstants', 'projectStringLiteralWords', 'hostModel', 'parsedModule',
 \t'walkProcedureFilter', 'hiddenTypeNames', 'projectRunnableProcedures', 'projectWrittenNames',
-\t'projectNameMentions', 'projectSheetChanges', 'projectOpenedFileNumbers',
+\t'projectSheetChanges', 'projectOpenedFileNumbers',
 ];
 
 // A hand-built object option whose Sets JSON would drop: its Sets become arrays.
