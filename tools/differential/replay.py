@@ -83,7 +83,6 @@ _PROJECT_FIELDS = {
     "hiddenTypeNames": "hidden_type_names",
     "projectRunnableProcedures": "project_runnable_procedures",
     "projectWrittenNames": "project_written_names",
-    "projectNameMentions": "project_name_mentions",
     "projectSheetChanges": "project_sheet_changes",
     "projectOpenedFileNumbers": "project_opened_file_numbers",
 }

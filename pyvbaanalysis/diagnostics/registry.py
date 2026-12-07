@@ -627,7 +627,7 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     DiagnosticRuleEntry(
         name="formContents",
         run=lambda ctx, push: check_form_contents(
-            ctx.source, ctx.mod, ctx.opts.implicit_members, ctx.opts.project_name_mentions, ctx.activity, push
+            ctx.source, ctx.mod, ctx.opts.implicit_members, ctx.activity, push
         ),
     ),
     DiagnosticRuleEntry(
