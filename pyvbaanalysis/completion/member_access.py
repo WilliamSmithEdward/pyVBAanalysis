@@ -1710,7 +1710,20 @@ def _apply_default_member_return_type(
             ]
         )
     resolved = _host_member_return(type_name, "Item", ctx.model)
-    return resolved.type if resolved is not None else type_name
+    if resolved is not None:
+        return resolved.type
+    # An Item the library types As Object and names no class for is late bound:
+    # `c.Controls(0).Caption` reads Caption on what Access's Children returns, and
+    # compiles (XLIDE issue #1755). Indexing does not leave the collection's own
+    # type behind.
+    return (
+        None
+        if any(
+            m["name"].lower() == "item" and m.get("declaredType") == "Object"
+            for m in get_host_members(type_name, ctx.model)
+        )
+        else type_name
+    )
 
 
 def _msforms_member_return(owner_type: str, member_name: str) -> _ResolvedMemberReturn | None:

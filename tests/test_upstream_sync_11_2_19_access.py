@@ -276,3 +276,35 @@ def test_access_non_control_still_refused_as_control(cls: str) -> None:
     found = _control_errors([f"Take Make{cls}"], declarations)
     assert len(found) == 1
     assert found[0].startswith("argument-type-mismatch: ")
+
+
+# 8b5cc376: an index into an Item typed As Object is late bound
+# (childrenDefaultMember1755.test.ts).
+
+
+def _children_errors(parameter: str, line: str) -> list[str]:
+    source = "\r\n".join(["Option Explicit", f"Public Sub Main({parameter})", f"    {line}", "End Sub", ""])
+    return [
+        f"{d.code}: {d.message}"
+        for d in _diagnostics([{"name": "Module1", "type": "standard", "source": source}], "access")
+        if d.severity is DiagnosticSeverity.ERROR
+    ]
+
+
+@pytest.mark.parametrize(
+    "declaration, line",
+    [
+        ("c As Control", "Debug.Print c.Controls(0).Caption"),
+        ("c As Control", "Debug.Print c.Controls.Item(0).Caption"),
+        ("c As Control", 'MsgBox c.Controls(0).Caption & " cannot be empty!", vbOKOnly + vbExclamation'),
+        ("t As TextBox", "Debug.Print t.Controls(0).Caption"),
+        ("o As OptionGroup", "o.Controls(1).Enabled = False"),
+        ("f As Form", "Debug.Print f.Controls(0).Caption"),
+    ],
+)
+def test_indexed_children_item_is_late_bound(declaration: str, line: str) -> None:
+    assert _children_errors(declaration, line) == []
+
+
+def test_member_children_itself_lacks_still_reports() -> None:
+    assert "Caption" in "\n".join(_children_errors("c As Control", "Debug.Print c.Controls.Caption"))
