@@ -53,7 +53,6 @@ STAMPED_METHODS: dict[str, str] = {
     "hiddenTypeNames": "hidden_type_names",
     "runnableProcedureNames": "runnable_procedure_names",
     "writtenNames": "written_names",
-    "nameMentions": "name_mentions",
     "sheetChanges": "sheet_changes",
     "openedFileNumbers": "opened_file_numbers",
 }
