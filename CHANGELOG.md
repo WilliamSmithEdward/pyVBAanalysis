@@ -5,7 +5,7 @@ All notable changes to pyVBAanalysis are recorded here. The format follows
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): a minor version
 per milestone.
 
-## 3.0.4 - 2026-12-07
+## 3.0.5 - 2026-12-07
 
 Sync the analyzer and evidence data to XLIDE 11.2.19 (commit b3f91bd). The
 oracle corpus grows from 17,975 to 20,931 cases; the catalogue stays at 227
