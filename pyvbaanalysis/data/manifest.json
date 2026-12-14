@@ -1,23 +1,23 @@
 {
   "sourceRepo": "WilliamSmithEdward/xlide_vscode",
-  "xlideVersion": "11.2.19",
-  "xlideCommit": "b3f91bd40e45b1f08afb66438ed316c701380ddd",
+  "xlideVersion": "11.6.1-35-gbec7f6eb",
+  "xlideCommit": "bec7f6eb5fc4a446317f531df3797d5f628d9fb6",
   "files": {
     "vbe_oracle_cases.json": {
       "sha256": "156e284a96940bad132a18e65d46d45a642950ce5c71c851cd12e67ee6683acd",
       "bytes": 16515131
     },
     "diagnostic_influence_audit.json": {
-      "sha256": "12902ccdcc2f110c89d2b15ac79233f9633c42823460ace0a4877c19efa71bdf",
-      "bytes": 810064
+      "sha256": "12b8aeca43cfce86a5a8c464a9b98e68b13d3ae68df5bc9e741e87b35f9a9bd9",
+      "bytes": 811437
     },
     "rule_metadata.json": {
-      "sha256": "6d640118eb4523a2244fc63cec44567305a138719fe1640f1e6099a1c00a75ac",
-      "bytes": 92806
+      "sha256": "5f7deb720e3970124070403ea59e7204ed7be0ee060aa162f80b50707c5daffb",
+      "bytes": 93594
     }
   },
   "oracleCaseCount": 20931,
-  "diagnosticCodeCount": 230,
+  "diagnosticCodeCount": 232,
   "diagnosticCodes": [
     "addressof-misuse",
     "ambiguous-enum-member",
@@ -85,6 +85,7 @@
     "else-without-if",
     "empty-enum",
     "empty-file-path",
+    "empty-string-literal",
     "empty-type",
     "enum-member-not-constant",
     "enum-member-type-mismatch",
@@ -240,6 +241,7 @@
     "unreachable-code",
     "unterminated-string",
     "unusable-declare",
+    "unused-label",
     "unused-procedure",
     "unused-variable",
     "variable-never-read",
@@ -250,7 +252,7 @@
     "withevents-declaration",
     "wrong-number-of-dimensions"
   ],
-  "ruleCount": 227,
+  "ruleCount": 229,
   "ruleNames": [
     "addressOfMisuse",
     "ambiguousEnumMember",
@@ -318,6 +320,7 @@
     "elseWithoutIf",
     "emptyEnum",
     "emptyFilePath",
+    "emptyStringLiteral",
     "emptyType",
     "enumMemberNotConstant",
     "enumMemberTypeMismatch",
@@ -470,6 +473,7 @@
     "unreachableCode",
     "unterminatedString",
     "unusableDeclare",
+    "unusedLabel",
     "unusedProcedure",
     "unusedVariable",
     "variableNeverRead",
