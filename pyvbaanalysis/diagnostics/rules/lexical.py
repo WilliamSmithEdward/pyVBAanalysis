@@ -7,6 +7,7 @@ string literals and invalid line continuations. Self-contained (source + tokens)
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from ...lexer.token_kinds import TokenKind, VbaToken
 from ...lexer.tokenize import tokenize_cached
@@ -31,7 +32,11 @@ def is_vba_wsc(ch: str) -> bool:
 
 
 def is_identifier_part_char(ch: str) -> bool:
-    return ch in _IDENT_PART
+    if not ch:
+        return False
+    if ch in _IDENT_PART:
+        return True
+    return unicodedata.category(ch)[0] in ("L", "N")
 
 
 def _count_quotes(text: str) -> int:
@@ -92,11 +97,19 @@ def check_invalid_line_continuations(source: str, push: PushFn) -> None:
     """
     n = len(source)
     line_start = 0
+    in_continued_comment = False
     while line_start < n:
         line_end = line_start
         while line_end < n and source[line_end] != "\r" and source[line_end] != "\n":
             line_end += 1
-        _check_line(source, line_start, line_end, push)
+        if in_continued_comment:
+            in_continued_comment = _line_ends_with_continuation(source, line_start, line_end)
+        else:
+            comment_start = _physical_line_comment_start(source, line_start, line_end)
+            _check_line(source, line_start, line_end, comment_start, push)
+            in_continued_comment = comment_start is not None and _line_ends_with_continuation(
+                source, comment_start, line_end
+            )
         if line_end >= n:
             break
         line_start = (
@@ -106,10 +119,24 @@ def check_invalid_line_continuations(source: str, push: PushFn) -> None:
         )
 
 
-def _check_line(source: str, line_start: int, line_end: int, push: PushFn) -> None:
-    comment_start = _physical_line_comment_start(source, line_start, line_end)
-    if comment_start is None:
-        comment_start = line_end
+def _line_ends_with_continuation(source: str, start: int, line_end: int) -> bool:
+    last = _last_non_wsc_offset(source, start, line_end)
+    return (
+        last is not None
+        and source[last] == "_"
+        and last > start
+        and is_vba_wsc(source[last - 1])
+    )
+
+
+def _check_line(
+    source: str,
+    line_start: int,
+    line_end: int,
+    found_comment_start: int | None,
+    push: PushFn,
+) -> None:
+    comment_start = found_comment_start if found_comment_start is not None else line_end
     code_last = _last_non_wsc_offset(source, line_start, comment_start)
     if code_last is None:
         return
@@ -173,8 +200,23 @@ def _physical_line_comment_start(source: str, line_start: int, line_end: int) ->
             statement_start = True
             i += 1
             continue
+        if statement_start and "0" <= ch <= "9":
+            # A leading line number (`10 Rem ...`) still leaves `Rem` at statement start.
+            while i + 1 < line_end and "0" <= source[i + 1] <= "9":
+                i += 1
+            i += 1
+            continue
         if statement_start and _starts_rem_comment(source, i, line_end):
             return i
+        if (
+            ch in ("e", "E")
+            and (i == line_start or not is_identifier_part_char(_char(source, i - 1)))
+            and source[i : i + 4].lower() == "else"
+            and (i + 4 >= line_end or not is_identifier_part_char(_char(source, i + 4)))
+        ):
+            statement_start = True
+            i += 4
+            continue
         statement_start = False
         i += 1
     return None
@@ -183,6 +225,7 @@ def _physical_line_comment_start(source: str, line_start: int, line_end: int) ->
 def _underscores_outside_strings(source: str, start: int, end: int) -> list[int]:
     offsets: list[int] = []
     in_string = False
+    in_bracket = False
     i = start
     while i < end:
         ch = source[i]
@@ -194,8 +237,17 @@ def _underscores_outside_strings(source: str, start: int, end: int) -> list[int]
                     in_string = False
             i += 1
             continue
+        if in_bracket:
+            if ch == "]":
+                in_bracket = False
+            i += 1
+            continue
         if ch == '"':
             in_string = True
+            i += 1
+            continue
+        if ch == "[":
+            in_bracket = True
             i += 1
             continue
         if ch == "_":

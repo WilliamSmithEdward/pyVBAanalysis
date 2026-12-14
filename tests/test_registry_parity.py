@@ -29,7 +29,7 @@ _DIAGNOSTICS_DIR = Path(__file__).resolve().parent.parent / "pyvbaanalysis" / "d
 _PUSH_RE = re.compile(r'push\(\s*"(\w+)"')
 # rule = "a" if condition else "b" - a rule name selected at runtime between two
 # literals and pushed via the variable (argument_inference.py's type-mismatch pair).
-_SELECTED_RE = re.compile(r'"(\w+)"\s*\n?\s*if\s.+?\selse\s+"(\w+)"', re.DOTALL)
+_SELECTED_RE = re.compile(r'"(\w+)"\s*\n?\s*if\s(?:(?!\belse\b).)+?\selse\s+"(\w+)"', re.DOTALL)
 # report("ruleName", ...) - a rule module's local helper that forwards to push, as
 # doc_comments.py does after upstream's docComments.ts. Other local helpers named
 # `report` take a word that is not a rule name ("variable", "enum", ...), so only

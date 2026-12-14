@@ -44,7 +44,11 @@ from ...parser.nodes import (
     StatementNode,
     iter_body_nodes,
 )
-from ...runtime.vba_runtime import resolve_runtime_function, resolve_runtime_object
+from ...runtime.vba_runtime import (
+    resolve_runtime_function,
+    resolve_runtime_object,
+    resolve_vba_library_qualifier,
+)
 from ...symbols.name_resolution import BareIdentifierContext, BareIdentifierResolutionScope
 from ...symbols.symbol_model import (
     ModuleSymbols,
@@ -2698,11 +2702,12 @@ def check_set_assignments(
                     target_span,
                 )
                 return
-            expected = (
+            base_expected = (
                 target_declared_type.as_type
                 if target_declared_type.resolved
                 else env.get(target_name.lower())
             )
+            expected = base_expected if base_expected is not None else def_type_of(symbols, target_name)
             target_type = normalize_type(expected)
             # `Set t = Prompt` with t As MSForms.TextBox and Prompt a Label on this
             # form (XLIDE issue #315, measured in Excel 16.0: 13).
@@ -2729,18 +2734,53 @@ def check_set_assignments(
                     Span(span.start + value[0].start, span.start + value[0].end),
                 )
                 return
-            # `Set v = 5` is refused whatever v is: a literal is never an object
-            # reference ("Object required", XLIDE issue #125, measured in Excel 16.0).
-            if (
-                (not target_type or target_type == "variant")
-                and len(value) == 1
-                and _is_scalar_literal_token(value[0])
-            ):
+            # `Set v = 5` and `Set v = n` (where n is scalar) are refused whatever v is
+            # ("Object required", XLIDE issue #125, measured in Excel 16.0).
+            if not target_type or target_type == "variant":
+                if len(value) == 1 and _is_scalar_literal_token(value[0]):
+                    push(
+                        "setRequiresObject",
+                        f"Set assigns an object reference, but {value[0].raw_text} is a literal value. "
+                        "This is a VBE compile error: Object required.",
+                        Span(span.start + value[0].start, span.start + value[0].end),
+                    )
+                    return
+                if len(value) == 1 and value[0].kind is TokenKind.IDENTIFIER:
+                    rhs_declared = env.get(value[0].raw_text.lower())
+                    rhs_type = normalize_type(rhs_declared)
+                    if rhs_type and is_known_scalar_type(rhs_type):
+                        push(
+                            "setRequiresObject",
+                            f"Set assigns an object reference, but '{value[0].raw_text}' is declared As "
+                            f"{rhs_declared}. This is a VBE compile error: Object required.",
+                            Span(span.start + value[0].start, span.start + value[0].end),
+                        )
+                        return
+            vba_qualifier = resolve_vba_library_qualifier(expected) if expected is not None else None
+            is_non_object_user_type = (
+                target_type is not None
+                and expected is not None
+                and (
+                    any(
+                        child.kind in (VbaSymbolKind.ENUM, VbaSymbolKind.TYPE)
+                        and child.name.lower() == target_type
+                        for child in (symbols.root.children or ())
+                    )
+                    or any(
+                        sym.kind in (VbaSymbolKind.ENUM, VbaSymbolKind.TYPE)
+                        and sym.name.lower() == target_type
+                        for sym in (project_visible_symbols or ())
+                    )
+                    or resolve_host_enum(expected, member_ctx.model) is not None
+                    or (vba_qualifier is not None and vba_qualifier.constants is not None)
+                )
+            )
+            if is_non_object_user_type:
                 push(
                     "setRequiresObject",
-                    f"Set assigns an object reference, but {value[0].raw_text} is a literal value. "
+                    f"Set assigns an object reference, but '{target_name}' is declared As {expected}. "
                     "This is a VBE compile error: Object required.",
-                    Span(span.start + value[0].start, span.start + value[0].end),
+                    target_span,
                 )
                 return
             if not target_type or not is_known_scalar_type(target_type):

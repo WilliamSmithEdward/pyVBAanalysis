@@ -1059,20 +1059,22 @@ def _check_declaration_group(
         if group.is_const:
             eq = next((k for k, tok in enumerate(toks) if tok.raw_text == "="), -1)
             read = [] if eq < 0 else toks[eq + 1 :]
-        elif decl.fixed_length is not None:
-            # `Dim s As String * L` (XLIDE issue #451, measured in Excel 16.0).
-            star = next((k for k, tok in enumerate(toks) if tok.raw_text == "*"), -1)
-            read = [] if star < 0 else toks[star + 1 :]
-        elif decl.is_array and js_trim(decl.array_bounds or "") != "":
-            open_ = next((k for k, tok in enumerate(toks) if tok.raw_text == "("), -1)
-            depth = 0
-            if open_ >= 0:
-                for i in range(open_, len(toks)):
-                    raw = toks[i].raw_text
-                    depth += 1 if raw == "(" else -1 if raw == ")" else 0
-                    if depth == 0:
-                        read = toks[open_ + 1 : i]
-                        break
+        else:
+            if decl.fixed_length is not None:
+                # `Dim s As String * L` (XLIDE issue #451, measured in Excel 16.0).
+                star = next((k for k, tok in enumerate(toks) if tok.raw_text == "*"), -1)
+                if star >= 0:
+                    read.extend(toks[star + 1 :])
+            if decl.is_array and js_trim(decl.array_bounds or "") != "":
+                open_ = next((k for k, tok in enumerate(toks) if tok.raw_text == "("), -1)
+                depth = 0
+                if open_ >= 0:
+                    for i in range(open_, len(toks)):
+                        raw = toks[i].raw_text
+                        depth += 1 if raw == "(" else -1 if raw == ")" else 0
+                        if depth == 0:
+                            read.extend(toks[open_ + 1 : i])
+                            break
         for i, tok in enumerate(read):
             name = token_name(tok)
             if (

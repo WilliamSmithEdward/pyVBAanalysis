@@ -238,7 +238,7 @@ def _scalar_member_accesses(
     for i in range(len(toks) - 1):
         if toks[i + 1].raw_text != ".":
             continue
-        if _raw(_at(toks, i - 1)) == ".":
+        if _raw(_at(toks, i - 1)) in (".", "!"):
             continue
         name = token_name(toks[i])
         if not name:
@@ -1097,25 +1097,44 @@ def _walk_object_state(
                         facts,
                     )
         # A block If's own line and its ElseIf lines read their conditions
-        # as the block is entered (issue #424).
+        # as the block is entered (issue #424); if an earlier branch guards
+        # `If x Is Nothing Then`, later ElseIf conditions only run when x is
+        # not Nothing.
         if isinstance(node, IfBlockNode):
-            for branch in node.branches:
-                if branch.branch_kind is not IfBranchKind.ELSE:
-                    header = StatementNode(
-                        span=branch.header_span,
-                        raw=source[branch.header_span.start : branch.header_span.end],
-                    )
-                    _check_object_variable_not_set_statement(
-                        source,
-                        header,
-                        locals_,
-                        state,
-                        set_anywhere,
-                        member_ctx,
-                        reporter,
-                        lets,
-                        facts,
-                    )
+            header_state: dict[str, ObjectVariableState] = dict(state)
+            for b, branch in enumerate(node.branches):
+                if branch.branch_kind is IfBranchKind.ELSE:
+                    continue
+                target_state = state if b == 0 else header_state
+                header = StatementNode(
+                    span=branch.header_span,
+                    raw=source[branch.header_span.start : branch.header_span.end],
+                )
+                _check_object_variable_not_set_statement(
+                    source,
+                    header,
+                    locals_,
+                    target_state,
+                    set_anywhere,
+                    member_ctx,
+                    reporter,
+                    lets,
+                    facts,
+                )
+                if b == 0:
+                    for k, v in state.items():
+                        header_state[k] = v
+                header_toks = statement_tokens_after_leading_label(source, branch.header_span)
+                if (
+                    len(header_toks) >= 4
+                    and token_text(header_toks[2]) == "is"
+                    and token_text(header_toks[3]) == "nothing"
+                    and (len(header_toks) == 4 or token_text(header_toks[4]) == "then")
+                ):
+                    guarded_name = token_name(header_toks[1])
+                    guarded = guarded_name.lower() if guarded_name is not None else None
+                    if guarded and header_state.get(guarded) == "unset":
+                        header_state[guarded] = "set"
         # A For Each that runs to its end leaves the control variable
         # Nothing, so an access after the loop is right to report. One
         # the body can leave early - Exit For, or a GoTo out of it -
@@ -2266,7 +2285,7 @@ def _unset_object_member_accesses(
     toks = statement_tokens(source, span)
     out: list[tuple[str, Span]] = []
     for i in range(len(toks) - 1):
-        if toks[i + 1].raw_text != "." or _raw(_at(toks, i - 1)) == ".":
+        if toks[i + 1].raw_text != "." or _raw(_at(toks, i - 1)) in (".", "!"):
             continue
         name = token_name(toks[i])
         if not name:

@@ -318,6 +318,8 @@ def _run_rules(
     takes_headers: list[bool] = []
     expression_visitors: list[ProcedureExpressionVisitor] = []
     for rule in DIAGNOSTIC_RULE_REGISTRY:
+        if opts.errors_only and rule.name in _NON_ERROR_RULES:
+            continue
         buffer: list[VbaDiagnostic] = []
         buffers.append(buffer)
         push = push_into(buffer)
@@ -362,6 +364,18 @@ def _run_rules(
         out = [item for item in out if item.severity is DiagnosticSeverity.ERROR]
     return out if opts.raw_rule_output else deduplicate_diagnostics(out)
 
+
+# These rules only emit warnings/information; severity overrides cannot promote them.
+_NON_ERROR_RULES: frozenset[str] = frozenset(
+    {
+        "unusedDeclarations",
+        "unusedPrivateProcedures",
+        "unreachableCode",
+        "unusedLabels",
+        "emptyStringLiterals",
+        "docComments",
+    }
+)
 
 # The codes of the rules that report an error raised when a statement runs.
 _RUNTIME_ERROR_CODES: frozenset[str] = frozenset(

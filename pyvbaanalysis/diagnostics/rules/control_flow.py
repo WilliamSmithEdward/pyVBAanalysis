@@ -47,7 +47,13 @@ from ...parser.nodes import (
     iter_body_nodes_in_context,
 )
 from ...symbols.name_resolution import BareIdentifierContext
-from ...symbols.symbol_model import ModuleSymbols, VbaProjectTypeName, VbaSymbol
+from ...symbols.symbol_model import (
+    ModuleSymbols,
+    VbaProjectTypeKind,
+    VbaProjectTypeName,
+    VbaSymbol,
+    VbaSymbolKind,
+)
 from ...types.type_inference import (
     DeclaredValueShape,
     SourceDeclaredShape,
@@ -65,6 +71,7 @@ from ..walker import (
     for_each_statement,
     is_inactive_node,
     raw_expression_tokens,
+    statement_and_branch_spans,
     statement_tokens,
     statement_tokens_after_leading_label,
     token_name,
@@ -97,6 +104,27 @@ def check_for_each_loop_types(
     control variable is reported with its specific shape, a host class is accepted,
     and the known-scalar cases are flagged As-is.
     """
+    local_types: list[VbaProjectTypeName] = []
+    for sym in symbols.root.children or ():
+        if sym.kind is VbaSymbolKind.TYPE:
+            local_types.append(
+                VbaProjectTypeName(
+                    name=sym.name,
+                    kind=VbaProjectTypeKind.USER_TYPE,
+                    module_name=symbols.module_name,
+                )
+            )
+        elif sym.kind is VbaSymbolKind.ENUM:
+            local_types.append(
+                VbaProjectTypeName(
+                    name=sym.name,
+                    kind=VbaProjectTypeKind.ENUM,
+                    module_name=symbols.module_name,
+                )
+            )
+    effective_project_types: Sequence[VbaProjectTypeName] | None = (
+        [*(project_types or ()), *local_types] if local_types else project_types
+    )
     for member in active_module_members(mod, activity):
         if not isinstance(member, ProcedureNode):
             continue
@@ -109,7 +137,7 @@ def check_for_each_loop_types(
             )
 
         _check_for_each_loop_types_in_body(
-            member.body, shapes, project_types, model, activity, push, resolve_shape
+            member.body, shapes, effective_project_types, model, activity, push, resolve_shape
         )
 
 
@@ -243,6 +271,8 @@ def _for_each_source_type_problem(
     if shape.is_array or not shape.as_type:
         return None
     resolved = resolve_type_name(shape.as_type, project_types, model)
+    if resolved is not None and resolved.kind in ("userType", "enum"):
+        return f"it is declared As {shape.as_type}"
     if resolved is not None and resolved.kind != "primitive":
         return None
     normalized = normalize_type(shape.as_type)
@@ -307,14 +337,15 @@ def check_exit_statements(source: str, push: PushFn) -> ProcedureStatementVisito
         label = _enclosing_proc_label(member.proc_kind)
 
         def visitor(stmt: LeafStatementNode) -> None:
-            hit = _exit_target(source, stmt.span)
-            if hit is not None and hit[0] != expected:
-                word, hit_span = hit
-                push(
-                    "exitWrongProcedure",
-                    f"'Exit {word}' is not valid inside a {label}; use 'Exit {expected}'.",
-                    hit_span,
-                )
+            for span in statement_and_branch_spans(stmt):
+                hit = _exit_target(source, span)
+                if hit is not None and hit[0] != expected:
+                    word, hit_span = hit
+                    push(
+                        "exitWrongProcedure",
+                        f"'Exit {word}' is not valid inside a {label}; use 'Exit {expected}'.",
+                        hit_span,
+                    )
 
         return visitor
 
@@ -339,62 +370,67 @@ def _exit_phrase_span(base: Span, first_start: int, target_end: int) -> Span:
 def _check_context_statement(
     source: str, stmt: LeafStatementNode, ctx: _StatementContext, push: PushFn
 ) -> None:
-    toks = statement_tokens_after_leading_label(source, stmt.span)
-    if not toks:
-        return
-    first = toks[0]
-    w0 = token_text(first)
-
-    # `If n = 1 GoTo Done` needs no Then, with an Else after it or without (XLIDE
-    # issue #1732, measured in Excel, Word, PowerPoint and Access 16.0). `If n = 1
-    # GoSub Done` and a GoTo with no label are Syntax errors.
-    jumps = any(
-        1 < i < len(toks) - 1
-        and t.kind is TokenKind.KEYWORD
-        and token_text(t) == "goto"
-        and token_text(toks[i - 1]) != "error"
-        for i, t in enumerate(toks)
-    )
-    if w0 == "if" and not jumps and not any(token_text(t) == "then" for t in toks):
-        push("ifMissingThen", "If statement is missing 'Then'.", absolute_span(stmt.span, first))
-
-    if w0 == "case" and ctx.select_depth == 0:
-        push(
-            "caseOutsideSelect",
-            "'Case' can only appear inside a 'Select Case' block.",
-            absolute_span(stmt.span, first),
+    outer_toks = statement_tokens_after_leading_label(source, stmt.span)
+    outer_first = outer_toks[0] if outer_toks else None
+    if outer_first is not None:
+        w0 = token_text(outer_first)
+        # `If n = 1 GoTo Done` needs no Then, with an Else after it or without (XLIDE
+        # issue #1732, measured in Excel, Word, PowerPoint and Access 16.0). `If n = 1
+        # GoSub Done` and a GoTo with no label are Syntax errors.
+        jumps = any(
+            1 < i < len(outer_toks) - 1
+            and t.kind is TokenKind.KEYWORD
+            and token_text(t) == "goto"
+            and token_text(outer_toks[i - 1]) != "error"
+            for i, t in enumerate(outer_toks)
         )
+        if w0 == "if" and not jumps and not any(token_text(t) == "then" for t in outer_toks):
+            push("ifMissingThen", "If statement is missing 'Then'.", absolute_span(stmt.span, outer_first))
 
-    if first.raw_text == "." and ctx.with_depth == 0:
-        push(
-            "memberAccessOutsideWith",
-            "A statement that starts with '.' must be inside a With block.",
-            absolute_span(stmt.span, first),
-        )
+    for span in statement_and_branch_spans(stmt):
+        toks = outer_toks if span is stmt.span else statement_tokens_after_leading_label(source, span)
+        if not toks:
+            continue
+        first = toks[0]
+        w0 = token_text(first)
 
-    leading_member = toks[1] if len(toks) > 1 else None
-    if first.raw_text == "." and ctx.with_depth > 0 and (leading_member is None or token_name(leading_member) is None):
-        push(
-            "invalidExpressionSyntax",
-            "Incomplete member access: type a member name after '.'.",
-            absolute_span(stmt.span, first),
-        )
-
-    if w0 == "exit":
-        target = toks[1] if len(toks) > 1 else None
-        target_word = token_text(target)
-        if target is not None and target_word == "for" and ctx.for_depth == 0:
+        if w0 == "case" and ctx.select_depth == 0:
             push(
-                "exitOutsideBlock",
-                "'Exit For' can only appear inside a For loop.",
-                _exit_phrase_span(stmt.span, first.start, target.end),
+                "caseOutsideSelect",
+                "'Case' can only appear inside a 'Select Case' block.",
+                absolute_span(span, first),
             )
-        elif target is not None and target_word == "do" and ctx.do_depth == 0:
+
+        if first.raw_text == "." and ctx.with_depth == 0:
             push(
-                "exitOutsideBlock",
-                "'Exit Do' can only appear inside a Do loop.",
-                _exit_phrase_span(stmt.span, first.start, target.end),
+                "memberAccessOutsideWith",
+                "A statement that starts with '.' must be inside a With block.",
+                absolute_span(span, first),
             )
+
+        leading_member = toks[1] if len(toks) > 1 else None
+        if first.raw_text == "." and ctx.with_depth > 0 and (leading_member is None or token_name(leading_member) is None):
+            push(
+                "invalidExpressionSyntax",
+                "Incomplete member access: type a member name after '.'.",
+                absolute_span(span, first),
+            )
+
+        if w0 == "exit":
+            target = toks[1] if len(toks) > 1 else None
+            target_word = token_text(target)
+            if target is not None and target_word == "for" and ctx.for_depth == 0:
+                push(
+                    "exitOutsideBlock",
+                    "'Exit For' can only appear inside a For loop.",
+                    _exit_phrase_span(span, first.start, target.end),
+                )
+            elif target is not None and target_word == "do" and ctx.do_depth == 0:
+                push(
+                    "exitOutsideBlock",
+                    "'Exit Do' can only appear inside a Do loop.",
+                    _exit_phrase_span(span, first.start, target.end),
+                )
 
 
 def _check_for_next_control_variable(
@@ -507,6 +543,11 @@ def _check_malformed_if_headers(source: str, node: IfBlockNode, push: PushFn) ->
             continue
         for i in range(start_kw + 1, close_then):
             tok = toks[i]
+            previous = toks[i - 1]
+            if previous.raw_text == "." or (
+                previous.raw_text == "!" and previous.end == tok.start
+            ):
+                continue
             if tok.kind is TokenKind.KEYWORD and token_text(tok) in _IF_CONDITION_RESERVED_KEYWORDS:
                 push(
                     "ifReservedKeywordInCondition",
@@ -1006,14 +1047,19 @@ def _malformed_open_statement(toks: Sequence[VbaToken]) -> str | None:
         if word == "as":
             saw_as = True
             continue
-        if word in _OPEN_MODE_WORDS and token_text(toks[i - 1]) != "for":
+        if i > 1 and word in _OPEN_MODE_WORDS and token_text(toks[i - 1]) != "for":
             # Output, Append, Random and Binary are contextual words a variable may
             # be named, so a mode word is one only where the grammar puts it: after
             # the path expression and before what follows the mode
             # (`Open path Output #1`, `Open path Output As #1`).
             prev = toks[i - 1]
             following = token_text(toks[i + 1]) if i + 1 < len(toks) else ""
-            ends_operand = prev.kind is not TokenKind.OPERATOR and prev.raw_text not in ("(", ",")
+            ends_operand = prev.kind is not TokenKind.OPERATOR and prev.raw_text not in (
+                "(",
+                ",",
+                ".",
+                "!",
+            )
             starts_clause = following in ("", "as", "access", "lock", "shared", "#")
             if ends_operand and starts_clause:
                 return f"An 'Open' statement's mode '{toks[i].raw_text}' must follow 'For'."

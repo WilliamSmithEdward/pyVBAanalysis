@@ -126,11 +126,21 @@ def check_empty_file_paths(
                     Span(span_start + path[0].start, span_start + path[0].end),
                 )
 
+            seen: set[str] = set()
             for span in statement_and_branch_spans(stmt):
                 toks = statement_tokens_after_leading_label(source, span)
                 head = token_text(toks[0] if toks else None)
-                for path in _statement_paths(head, toks):
-                    check(span.start, head, path)
+                shadowed = False
+                if head in _SHADOWABLE_FILE_STATEMENTS:
+                    if not source_names:
+                        source_names.append(source_name_scope_for(symbols, member, project_visible_symbols))
+                    shadowed = runtime_callable_source_shadowed(head, source_names[0])
+                if not shadowed:
+                    for path in _statement_paths(head, toks):
+                        key = f"{head}:{span.start + path[0].start}" if path else ""
+                        if key and key not in seen:
+                            seen.add(key)
+                            check(span.start, head, path)
                 for i in range(len(toks) - 1):
                     name = token_text(toks[i])
                     if (
@@ -147,11 +157,18 @@ def check_empty_file_paths(
                     close = match_paren_from(toks, i + 1)
                     args = split_top_level_token_groups(toks[i + 2 : close], 0, ",") if close > 0 else []
                     if len(args) >= 1 and (name == "dir" or len(args) == 1):
-                        check(span.start, name, args[0])
+                        key = f"{name}:{span.start + args[0][0].start}" if args[0] else ""
+                        if key and key not in seen:
+                            seen.add(key)
+                            check(span.start, name, args[0])
 
         return visitor
 
     return factory
+
+
+# VBA.FileSystem statement procedures that a project Sub/Function can shadow.
+_SHADOWABLE_FILE_STATEMENTS = frozenset({"mkdir", "chdir", "rmdir", "kill", "setattr", "filecopy"})
 
 
 def _statement_paths(head: str, toks: Sequence[VbaToken]) -> list[list[VbaToken]]:

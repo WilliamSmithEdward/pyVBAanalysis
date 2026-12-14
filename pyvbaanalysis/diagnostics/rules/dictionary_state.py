@@ -125,7 +125,11 @@ def _check_procedure(
         if jump_target_label_declaration(source, node.span):
             states.clear()
         if isinstance(node, StatementNode) and node.single_line_if_branches is not None:
-            forget(names_in(source, node.span))
+            names = set(names_in(source, node.span))
+            subject = with_subjects[-1] if with_subjects else None
+            if subject and any(tok.raw_text == "." for tok in statement_tokens_after_leading_label(source, node.span)):
+                names.add(subject)
+            forget(names)
             return
         own = statement_tokens_after_leading_label(source, node.span)
         # Inside `With d`, `.Add "a", 1` is d's (issue #295, measured in Excel 16.0).
@@ -201,7 +205,11 @@ def _check_procedure(
             and token_name(toks[2])
         ):
             return {(token_name(toks[2]) or "").lower()}
-        return names_in(source, stmt.span)
+        touched = set(names_in(source, stmt.span))
+        subject = with_subjects[-1] if with_subjects else None
+        if subject and any(tok.raw_text == "." for tok in toks):
+            touched.add(subject)
+        return touched
 
     def enter(node: BodyNode) -> None:
         if not isinstance(node, WithBlockNode):

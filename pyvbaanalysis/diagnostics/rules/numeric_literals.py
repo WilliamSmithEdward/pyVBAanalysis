@@ -49,7 +49,7 @@ from ..context import PushFn
 _INTEGER_MAX = 32767
 _LONG_MAX = 2147483647
 _LONGLONG_MAX = 9223372036854775807
-_SINGLE_MAX = 3.402823e38
+_SINGLE_MAX = 3.4028235e38
 _CURRENCY_MAX = 922337203685477.5807
 _OPERAND_STARTS = frozenset(
     {
@@ -196,9 +196,11 @@ def _check_integer(tok: VbaToken, following: VbaToken | None, push: PushFn) -> N
     if suffix == "%" and value > _INTEGER_MAX:
         reject(f"The literal '{raw}' is outside the Integer range -32768 to 32767 of its '%' type suffix.")
     elif suffix == "&" and value > _LONG_MAX:
-        # `3000000000&"x"` reads as concatenation; only a `&` nothing follows, or
-        # an operator follows, is the Long suffix.
-        if following is None or following.kind in _SUFFIX_ENDS:
+        # `3000000000&"x"`, `3000000000&(1 + 2)`, `3000000000&-1` read as
+        # concatenation; only a `&` nothing follows, or a non-operand-starting
+        # operator/punctuation follows, is the Long suffix.
+        starts_concat_operand = following is not None and following.raw_text in ("(", "-", "+")
+        if not starts_concat_operand and (following is None or following.kind in _SUFFIX_ENDS):
             if not (following is not None and following.kind in _OPERAND_STARTS):
                 reject(
                     f"The literal '{raw}' is outside the Long range -2147483648 to 2147483647 of its "
@@ -339,8 +341,12 @@ def _date_part_problem(text: str) -> str | None:
         if not isinstance(from_name, int) or any(_DIGITS_RE.fullmatch(part) is None for part in numbers):
             return None
         month = float(from_name)
-        day = js_number(numbers[0])
-        year_text = numbers[1] if len(numbers) > 1 else None
+        if len(numbers) == 2 and len(numbers[0]) >= 3 and len(numbers[1]) <= 2:
+            year_text = numbers[0]
+            day = js_number(numbers[1])
+        else:
+            day = js_number(numbers[0])
+            year_text = numbers[1] if len(numbers) > 1 else None
         if len(numbers) == 1 and day > 31:
             return None  # `#Jan 2000#` is a month and a year
     elif len(parts[0]) >= 3:

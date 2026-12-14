@@ -19,7 +19,7 @@ Measured in Excel 16.0 (build 20326, 2026-09-25):
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import Protocol, cast
 
@@ -34,8 +34,19 @@ from ...host.host_model import resolve_host_alias
 from ...lexer.token_helpers import is_decimal_line_number
 from ...lexer.token_kinds import TokenKind, VbaToken
 from ...lexer.tokenize import tokenize_cached
-from ...parser.nodes import LeafStatementNode, ModuleNode, ProcedureNode, Span, StatementNode
+from ...parser.nodes import (
+    BodyNode,
+    IfBlockNode,
+    IfBranchKind,
+    LeafStatementNode,
+    ModuleNode,
+    ProcedureNode,
+    Span,
+    StatementNode,
+    is_leaf_statement,
+)
 from ...symbols.symbol_model import (
+    ModuleSymbolKind,
     ModuleSymbols,
     VbaProcedureSignature,
     VbaSymbolKind,
@@ -54,8 +65,9 @@ from ..context import PushFn
 from ..walker import (
     active_module_members,
     bare_assignment_target,
+    block_header_statements,
     first_executable_token_index,
-    for_each_statement,
+    is_inactive_node,
     statement_and_branch_spans,
     statement_tokens,
     token_name,
@@ -223,19 +235,68 @@ def check_statement_forms(
                 (subs if signature.kind is VbaSymbolKind.SUB else not_subs).add(key.lower())
     # Functions and Property Gets that need an argument, by name: this
     # module's, and another module's Public one when it is the only one of
-    # its name. Read bare, `Main = F`, one is "Argument not optional" (issue
-    # #645, measured in Excel 16.0).
+    # its name. Read bare, `Main = F` or `MsgBox F`, one is "Argument not
+    # optional" (issues #645, #1803, measured in Excel 16.0).
     needs_argument: dict[str, str] = {}
+    own_needs_argument: set[str] = set()
+    own_public_function_names: set[str] = set()
+    qualified_needs_argument: set[str] = set()
+    own_is_project_class_cache: bool | None = None
+
+    def own_is_project_class() -> bool:
+        nonlocal own_is_project_class_cache
+        if own_is_project_class_cache is None:
+            own_is_project_class_cache = any(
+                type_.kind == "class" and type_.name.lower() == module_lower
+                for type_ in (ctx.project_class_members or [])
+            )
+        return own_is_project_class_cache
+
     own_signatures = build_module_type_signatures(symbols)
     for lower, own_signature in own_signatures.items():
         if own_signature.valued and _required(own_signature.params):
             needs_argument[lower] = module_lower
+            own_needs_argument.add(lower)
+            qualified_needs_argument.add(f"{module_lower}.{lower}")
+    # Also inspect own AST symbols directly so a Property Let written after a
+    # Property Get does not overwrite the Property Get's required-arg signature,
+    # and Declare Functions with required parameters are included too.
+    for symbol in root_children:
+        lower = symbol.name.lower()
+        if (
+            symbol.kind is VbaSymbolKind.FUNCTION
+            and (symbol.visibility.value if symbol.visibility is not None else None) != "Private"
+        ):
+            own_public_function_names.add(lower)
+        own_sig = own_signatures.get(lower)
+        is_property_get_with_required = symbol.kind is VbaSymbolKind.PROPERTY_GET and any(
+            child.kind is VbaSymbolKind.PARAMETER and not child.optional and not child.param_array
+            for child in (symbol.children or [])
+        )
+        is_declare_fn_with_required = (
+            symbol.kind is VbaSymbolKind.DECLARE
+            and symbol.declare_kind != "Sub"
+            and own_sig is not None
+            and _required(own_sig.params)
+        )
+        if is_property_get_with_required or is_declare_fn_with_required:
+            needs_argument[lower] = module_lower
+            own_needs_argument.add(lower)
+            qualified_needs_argument.add(f"{module_lower}.{lower}")
     if project_procedures is not None:
         for key, signatures in project_procedures.items():
             if not signatures:
                 continue
-            only = signatures[0]
             key_lower = key.lower()
+            for sig in signatures:
+                if (
+                    sig.kind is VbaSymbolKind.FUNCTION
+                    and (sig.visibility.value if sig.visibility is not None else None) != "Private"
+                    and sig.module_name.lower() != module_lower
+                    and _required(sig.params)
+                ):
+                    qualified_needs_argument.add(f"{sig.module_name.lower()}.{key_lower}")
+            only = signatures[0]
             if (
                 len(signatures) == 1
                 and key_lower not in own_signatures
@@ -262,6 +323,10 @@ def check_statement_forms(
             subs,
             not_subs,
             needs_argument,
+            own_needs_argument,
+            own_public_function_names,
+            qualified_needs_argument,
+            own_is_project_class,
         )
 
 
@@ -278,6 +343,10 @@ def _check_procedure(
     subs: set[str],
     not_subs: set[str],
     needs_argument: Mapping[str, str],
+    own_needs_argument: AbstractSet[str],
+    own_public_function_names: AbstractSet[str],
+    qualified_needs_argument: AbstractSet[str],
+    own_is_project_class: Callable[[], bool],
 ) -> None:
     env = type_environment_for(symbols, member)
     member_lower = member.name.lower()
@@ -416,15 +485,37 @@ def _check_procedure(
                 else -1
             )
             limit = then if then > 0 else len(toks)
+            head = token_text(_at(toks, first))
+            raw_eq = (
+                -1
+                if head in _COMPARING_OR_LOOP_HEADS
+                else top_level_operator_index(toks[first:limit], "=")
+            )
+            stmt_assign_eq = (
+                first + raw_eq
+                if raw_eq >= 0 and _is_assignment_equals(toks, first, first + raw_eq)
+                else -1
+            )
+            paren_depth = 0
             for i in range(limit):
                 tok = toks[i]
+                raw = tok.raw_text
+                if raw == "(":
+                    paren_depth += 1
+                    continue
+                if raw == ")":
+                    paren_depth = max(0, paren_depth - 1)
+                    continue
                 name = token_name(tok)
-                # `x = c.DoIt()` with DoIt a Sub of c's class (issue #369).
-                # After AddressOf it is addressof-misuse's (issue #299).
+                in_expr = name is not None and _is_expression_value_at(
+                    toks, i, head, stmt_assign_eq, callee, paren_depth
+                )
+                # `x = c.DoIt()` or `MsgBox c.DoIt` with DoIt a Sub of c's class (issues #369, #1803).
+                # After AddressOf it is addressof-misuse's (issue #299); Set RHS is propertyUse's.
                 if (
                     name
-                    and target is not None
-                    and i > eq
+                    and in_expr
+                    and not (set_statement and stmt_assign_eq >= 0 and i > stmt_assign_eq)
                     and _raw_at(toks, i - 1) == "."
                     and _raw_at(toks, i + 1) != "."
                     and token_text(_at(toks, i - 3)) != "addressof"
@@ -441,13 +532,13 @@ def _check_procedure(
                             at(i),
                         )
                         continue
-                # `Main = F`, `F + 1`, `CStr(F)` and `Module1.F` with F a Function
-                # that needs an argument (issue #645).
+                # `Main = F`, `MsgBox F`, `Debug.Print F`, `If F = "" Then`,
+                # `Module1.F`, and `Me.F` with F a Function/Property Get that
+                # needs an argument (issues #645, #1803).
                 bare_lower = name.lower() if name is not None else None
-                home = needs_argument.get(bare_lower) if bare_lower is not None else None
-                qualifier_raw = (
-                    token_name(_at(toks, i - 2)) if _raw_at(toks, i - 1) == "." else None
-                )
+                is_dotted = _raw_at(toks, i - 1) == "."
+                is_chained_dot = _raw_at(toks, i - 3) == "."
+                qualifier_raw = token_name(_at(toks, i - 2)) if is_dotted else None
                 qualifier = qualifier_raw.lower() if qualifier_raw is not None else None
                 # `F#(1, 2)` calls F: the type-declaration character stands between
                 # the name and its arguments (XLIDE issue #1752).
@@ -456,28 +547,49 @@ def _check_procedure(
                     and toks[i + 1].start == toks[i].end
                     and _raw_at(toks, i + 2) == "("
                 )
+                next_tok = _at(toks, i + 1)
+                bare_argument_start = (
+                    next_tok is not None
+                    and is_parenless_argument_start(next_tok)
+                    and token_text(next_tok) not in _CLAUSE_END_KEYWORDS
+                    and next_tok.start > toks[i].end
+                )
+                matches_bare_needs_arg = (
+                    not is_dotted
+                    and bare_lower is not None
+                    and bare_lower in needs_argument
+                    and bare_lower not in locals_
+                    and (bare_lower in own_needs_argument or bare_lower not in env)
+                    and bare_lower != member_lower
+                )
+                matches_qualified_needs_arg = (
+                    is_dotted
+                    and not is_chained_dot
+                    and qualifier is not None
+                    and bare_lower is not None
+                    and f"{qualifier}.{bare_lower}" in qualified_needs_argument
+                    and qualifier not in locals_
+                    and qualifier not in env
+                )
+                matches_me_needs_arg = (
+                    is_dotted
+                    and not is_chained_dot
+                    and qualifier == "me"
+                    and bare_lower is not None
+                    and symbols.module_kind is not ModuleSymbolKind.STANDARD
+                    and bare_lower in own_needs_argument
+                    and not (bare_lower in own_public_function_names and own_is_project_class())
+                )
                 if (
                     name
-                    and bare_lower is not None
-                    and home
-                    and target is not None
-                    and i > eq
+                    and in_expr
+                    and (matches_bare_needs_arg or matches_qualified_needs_arg or matches_me_needs_arg)
                     and not suffixed_call
                     and (_raw_at(toks, i + 1) or "") not in ("(", ".", "!", ":=")
                     # `n = Twice 3` gives its argument outside parentheses, a Syntax
                     # error that expression-call-requires-parens reports (XLIDE #1726).
-                    and not (
-                        is_parenless_argument_start(_at(toks, i + 1)) and toks[i + 1].start > toks[i].end
-                    )
-                    and (
-                        _raw_at(toks, i - 1) != "."
-                        or (qualifier == home and _raw_at(toks, i - 3) != ".")
-                    )
-                    and token_text(_at(toks, i - 1)) != "addressof"
-                    and not (qualifier and token_text(_at(toks, i - 3)) == "addressof")
-                    and bare_lower not in locals_
-                    and bare_lower not in env
-                    and bare_lower != member_lower
+                    and not bare_argument_start
+                    and not is_label(i)
                 ):
                     push(
                         "argumentCount",
@@ -659,12 +771,13 @@ def _check_procedure(
                         )
                         continue
                 if (
-                    target is not None
-                    and i > eq
+                    in_expr
+                    and not bare_argument_start
                     and lower in subs
                     and lower not in not_subs
                     and lower not in locals_
                     and lower not in env
+                    and not is_label(i)
                 ):
                     push(
                         "subUsedAsValue",
@@ -673,7 +786,189 @@ def _check_procedure(
                         at(i),
                     )
 
-    for_each_statement(member.body, visit, activity)
+    _visit_statements_and_all_headers(source, member.body, visit, activity)
+
+
+_COMPARING_OR_LOOP_HEADS: frozenset[str] = frozenset(
+    {"if", "elseif", "do", "loop", "while", "select", "case", "for"}
+)
+
+_NON_VALUE_STATEMENT_HEADS: frozenset[str] = frozenset(
+    {
+        "dim", "static", "const", "private", "public", "global", "friend",
+        "option", "implements", "exit", "end", "goto", "gosub", "resume",
+        "erase", "next", "declare", "type", "enum", "event",
+        "defbool", "defbyte", "defint", "deflng", "defcur", "defsng",
+        "defdbl", "defdec", "defdate", "defstr", "defobj", "defvar",
+        "deflnglng", "deflngptr",
+    }
+)  # fmt: skip
+
+# Clause-delimiting keywords that terminate a bare expression rather than starting a parenless argument.
+_CLAUSE_END_KEYWORDS: frozenset[str] = frozenset(
+    {"then", "else", "to", "step", "like", "as", "in", "until", "while"}
+)
+
+_NON_EXPRESSION_PREV_KEYWORDS: frozenset[str] = frozenset(
+    {"as", "new", "addressof", "goto", "gosub", "resume", "#"}
+)
+
+
+def _is_assignment_equals(toks: Sequence[VbaToken], first: int, eq: int) -> bool:
+    """Whether a top-level `=` at `eq` separates an assignment LHS from its RHS
+    (such as `x =`, `Set x =`, `a(0) =`, `obj.Prop =`, `.Prop =`), as opposed to
+    a comparison `=` inside a call statement argument (`MsgBox F = ""`)."""
+    head = token_text(_at(toks, first))
+    k = first + 1 if head in ("set", "let") else first
+    if k >= eq:
+        return False
+    if _raw_at(toks, k) == ".":
+        k += 1
+    if k >= eq or not token_name(_at(toks, k)):
+        return False
+    while k < eq:
+        if not token_name(_at(toks, k)):
+            return False
+        k += 1
+        while k < eq and _raw_at(toks, k) == "(":
+            depth = 1
+            k += 1
+            while k < eq and depth > 0:
+                if toks[k].raw_text == "(":
+                    depth += 1
+                elif toks[k].raw_text == ")":
+                    depth -= 1
+                k += 1
+            if depth != 0:
+                return False
+        if k == eq:
+            return True
+        if _raw_at(toks, k) not in (".", "!"):
+            return False
+        k += 1
+    return False
+
+
+def _is_expression_value_at(
+    toks: Sequence[VbaToken],
+    i: int,
+    head: str,
+    stmt_assign_eq: int,
+    callee: int,
+    paren_depth: int,
+) -> bool:
+    """Whether token `i` sits in an expression/value position (not a declaration,
+    assignment target at depth 0, statement-level call head, type/label/AddressOf
+    target, or loop variable)."""
+    if head in _NON_VALUE_STATEMENT_HEADS:
+        return False
+    if stmt_assign_eq >= 0 and i <= stmt_assign_eq and paren_depth == 0:
+        return False
+    prev = token_text(_at(toks, i - 1))
+    if prev in _NON_EXPRESSION_PREV_KEYWORDS:
+        return False
+    if _raw_at(toks, i - 1) == ".":
+        before_qual = token_text(_at(toks, i - 3))
+        if before_qual in ("addressof", "as", "new"):
+            return False
+    if stmt_assign_eq < 0 and paren_depth == 0:
+        if _is_statement_head_chain(toks, callee, i):
+            return False
+        if head == "redim":
+            return False
+        if head == "for" and prev in ("for", "each"):
+            return False
+        if head == "open" and prev in ("for", "access", "lock"):
+            return False
+    return True
+
+
+def _is_statement_head_chain(toks: Sequence[VbaToken], callee: int, target_index: int) -> bool:
+    """Whether token `target_index` is the callee or a member in the statement-head
+    call chain starting at `callee` (e.g. `Foo`, `c.DoWork`, `c.Self.S`,
+    `c.At(1).F`, `.Self.F`). A whitespace-separated `.Member` after the head
+    (such as `c.S .Self` or `MsgBox .F`) is an argument expression, not part of
+    the head chain."""
+    k = callee
+    if _raw_at(toks, k) == ".":
+        k += 1
+    while k <= target_index:
+        if not token_name(_at(toks, k)):
+            return False
+        if k == target_index:
+            return True
+        k += 1
+        while k < target_index and _raw_at(toks, k) == "(":
+            depth = 1
+            k += 1
+            while k < target_index and depth > 0:
+                if toks[k].raw_text == "(":
+                    depth += 1
+                elif toks[k].raw_text == ")":
+                    depth -= 1
+                k += 1
+            if depth != 0:
+                return False
+        if _raw_at(toks, k) not in (".", "!") or toks[k].start > toks[k - 1].end:
+            return False
+        k += 1
+    return False
+
+
+def _visit_statements_and_all_headers(
+    source: str,
+    body: Sequence[BodyNode],
+    visit: Callable[[LeafStatementNode], None],
+    activity: ConditionalActivityTracker | None = None,
+) -> None:
+    """Visits every leaf statement plus all block headers, including If/ElseIf
+    branch conditions (which sit on IfBlockNode.branches rather than node.body).
+    Uses an explicit stack to avoid Python recursion limits."""
+    stack: list[
+        Iterator[BodyNode] | StatementNode | tuple[StatementNode | None, Sequence[BodyNode]]
+    ] = [iter(body)]
+    while stack:
+        top = stack[-1]
+        if isinstance(top, StatementNode):
+            stack.pop()
+            visit(top)
+            continue
+        if isinstance(top, tuple):
+            header_stmt, branch_body = top
+            stack.pop()
+            if header_stmt is not None:
+                visit(header_stmt)
+            stack.append(iter(branch_body))
+            continue
+        for node in top:
+            if is_inactive_node(activity, node):
+                continue
+            if is_leaf_statement(node):
+                visit(node)
+                continue
+            if isinstance(node, IfBlockNode):
+                for branch in reversed(node.branches):
+                    header_stmt = (
+                        StatementNode(
+                            span=branch.header_span,
+                            raw=source[branch.header_span.start : branch.header_span.end],
+                        )
+                        if branch.branch_kind is not IfBranchKind.ELSE
+                        else None
+                    )
+                    stack.append((header_stmt, branch.body))
+                break
+            child = getattr(node, "body", None)
+            if isinstance(child, list):
+                before, after = block_header_statements(source, node)
+                if before is not None:
+                    visit(before)
+                if after is not None:
+                    stack.append(after)
+                stack.append(iter(child))
+                break
+        else:
+            stack.pop()
 
 
 def _scalar_operator(following: VbaToken | None, previous: VbaToken | None) -> VbaToken | None:

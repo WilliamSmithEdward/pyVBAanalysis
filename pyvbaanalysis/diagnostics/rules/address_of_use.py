@@ -35,9 +35,14 @@ from ...conditional.conditional_compilation import (
     host_win64,
 )
 from ...lexer.token_kinds import VbaToken
-from ...parser.nodes import LeafStatementNode, ModuleNode, ProcedureNode, Span
+from ...parser.nodes import LeafStatementNode, ModuleNode, ProcedureNode, Span, StatementNode
 from ...runtime.vba_runtime import resolve_runtime_function
-from ...symbols.symbol_model import ModuleSymbols, VbaProcedureSignature, VbaProjectClassMembers
+from ...symbols.symbol_model import (
+    ModuleSymbolKind,
+    ModuleSymbols,
+    VbaProcedureSignature,
+    VbaProjectClassMembers,
+)
 from ...types.type_inference import procedure_symbol_for
 from ...types.type_names import normalize_type
 from ..call_extraction import CallableTypeSignature
@@ -45,7 +50,7 @@ from ..callable_signatures import callable_type_signatures_for
 from ..context import PushFn, statement_tokens
 from ..walker import (
     active_module_members,
-    for_each_statement,
+    for_each_statement_with_headers,
     statement_and_branch_spans,
     token_name,
     token_text,
@@ -136,11 +141,19 @@ def check_address_of_use(
             signatures=signatures,
             is64=is64,
             explicit=explicit,
+            is_standard_module=symbols.module_kind is ModuleSymbolKind.STANDARD,
         )
 
         def each_statement(stmt: LeafStatementNode, scope: _Scope = scope) -> None:
+            is_single_line_if = isinstance(stmt, StatementNode) and bool(stmt.single_line_if_branches)
             for span in statement_and_branch_spans(stmt):
-                toks = statement_tokens(source, span)
+                raw_toks = statement_tokens(source, span)
+                then_index = (
+                    next((k for k, t in enumerate(raw_toks) if token_text(t) == "then"), -1)
+                    if is_single_line_if and span == stmt.span
+                    else -1
+                )
+                toks = raw_toks[: then_index + 1] if then_index >= 0 else raw_toks
                 for i, tok in enumerate(toks):
                     if token_text(tok) != "addressof":
                         continue
@@ -158,7 +171,7 @@ def check_address_of_use(
                         Span(span.start + tok.start, span.start + toks[end].end),
                     )
 
-        for_each_statement(member.body, each_statement, activity)
+        for_each_statement_with_headers(source, member.body, each_statement, activity)
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +184,7 @@ class _Scope:
     signatures: Mapping[str, CallableTypeSignature]
     is64: bool
     explicit: bool
+    is_standard_module: bool
 
 
 def _address_of_problem(toks: Sequence[VbaToken], at: int, scope: _Scope) -> tuple[str, str] | None:
@@ -196,22 +210,47 @@ def _address_of_problem(toks: Sequence[VbaToken], at: int, scope: _Scope) -> tup
             depth -= 1
     before = _at(toks, at - 1)
     after = _at(toks, last + 1)
-    # A call statement's argument: `Take AddressOf Cb`, `c.Add AddressOf Cb`.
-    callee_end = next(
-        (
-            k
-            for k, tok in enumerate(toks)
-            if k > 0 and (tok.raw_text != "." if k % 2 == 1 else token_name(tok) is None)
-        ),
-        -1,
+    # A call statement's argument: `Take AddressOf Cb`, `c.Add AddressOf Cb`,
+    # `.Add AddressOf Cb`, `Take fn:=AddressOf Cb`, `Take2 x = 1, AddressOf Cb`.
+    chain_end = 0
+    if _raw(toks, 0) == "." and token_name(_at(toks, 1)) is not None:
+        chain_end = 1
+    if token_name(_at(toks, chain_end)) is not None:
+        while chain_end < len(toks) and token_name(toks[chain_end]) is not None:
+            chain_end += 1
+            while chain_end < len(toks) and toks[chain_end].raw_text == "(":
+                d = 1
+                chain_end += 1
+                while chain_end < len(toks) and d > 0:
+                    if toks[chain_end].raw_text == "(":
+                        d += 1
+                    elif toks[chain_end].raw_text == ")":
+                        d -= 1
+                    chain_end += 1
+            if (
+                chain_end < len(toks)
+                and toks[chain_end].raw_text == "."
+                and toks[chain_end].start == toks[chain_end - 1].end
+            ):
+                chain_end += 1
+            else:
+                break
+    is_assign_head = (
+        _raw(toks, chain_end) == "="
+        or token_text(toks[0]) == "set"
+        or token_text(toks[0]) == "let"
     )
-    chain_end = len(toks) if callee_end < 0 else callee_end
+    is_named_arg = (
+        before is not None and before.raw_text == ":=" and token_name(_at(toks, at - 2)) is not None
+    )
+    slot_start = at - 2 if is_named_arg else at
+    slot_before = _at(toks, slot_start - 1)
     statement_argument = (
         open_index < 0
-        and at >= 1
-        and token_name(toks[0]) is not None
-        and not any(k < at and tok.raw_text == "=" for k, tok in enumerate(toks))
-        and (at == chain_end or (before is not None and before.raw_text == "," and at > chain_end))
+        and chain_end > 0
+        and not is_assign_head
+        and slot_start >= chain_end
+        and (slot_start == chain_end or (slot_before is not None and slot_before.raw_text == ","))
     )
     # `Debug.Print AddressOf Cb`: Print takes no AddressOf, whatever it names.
     if (
@@ -221,7 +260,7 @@ def _address_of_problem(toks: Sequence[VbaToken], at: int, scope: _Scope) -> tup
         and token_text(_at(toks, 2)) == "print"
     ):
         return (f"Debug.Print takes no 'AddressOf {text}'.", "Syntax error")
-    starts_slot = (before is not None and before.raw_text in ("(", ",")) or statement_argument
+    starts_slot = (slot_before is not None and slot_before.raw_text in ("(", ",")) or statement_argument
     if not starts_slot or (open_index < 0 and not statement_argument):
         return (
             f"AddressOf can stand only as an argument, and 'AddressOf {text}' is not one.",
@@ -273,12 +312,18 @@ def _address_of_problem(toks: Sequence[VbaToken], at: int, scope: _Scope) -> tup
                 f"'{name}' is a Declare, whose address AddressOf cannot take.",
                 "Invalid use of AddressOf operator",
             )
-        is_procedure = (
+        own_procedure = (
             kind == "sub"
             or kind == "function"
             or (kind is not None and kind.startswith("property"))
-            or lower in scope.project_procedure_names
         )
+        if own_procedure and not scope.is_standard_module:
+            return (
+                f"'{name}' is a procedure of a non-standard module, and AddressOf takes only "
+                "standard-module procedures.",
+                "Invalid use of AddressOf operator",
+            )
+        is_procedure = own_procedure or lower in scope.project_procedure_names
         if not is_procedure:
             # Len, Array and the other reserved words are reserved-keyword-in-expression's.
             if lower in VALUE_WORD_ERRORS:
@@ -296,11 +341,25 @@ def _address_of_problem(toks: Sequence[VbaToken], at: int, scope: _Scope) -> tup
     # AddressOf gives a LongPtr, which a ByVal Long takes no more than a LongLong (#298).
     signature = scope.signatures.get(callee_name) if callee_name and not member else None
     if signature is not None and scope.is64:
-        position = 0
-        for k in range(open_index + 1 if open_index >= 0 else 1, at):
-            if toks[k].raw_text == ",":
-                position += 1
-        param = signature.params[position] if position < len(signature.params) else None
+        if is_named_arg:
+            named_raw = token_name(_at(toks, at - 2))
+            named = named_raw.lower() if named_raw else None
+            param = (
+                next((p for p in signature.params if p.name.lower() == named), None)
+                if named
+                else None
+            )
+        else:
+            position = 0
+            paren_depth = 0
+            for k in range(open_index + 1 if open_index >= 0 else chain_end, slot_start):
+                if toks[k].raw_text == "(":
+                    paren_depth += 1
+                elif toks[k].raw_text == ")":
+                    paren_depth = max(0, paren_depth - 1)
+                elif paren_depth == 0 and toks[k].raw_text == ",":
+                    position += 1
+            param = signature.params[position] if position < len(signature.params) else None
         param_type = normalize_type(param.type_) if param is not None else None
         if param is not None and not param.by_ref and param_type and param_type in _NARROW:
             return (

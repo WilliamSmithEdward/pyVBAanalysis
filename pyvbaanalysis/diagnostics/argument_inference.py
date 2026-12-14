@@ -28,11 +28,12 @@ from ..completion.member_access import (
     resolve_exact_member_completion,
 )
 from ..constants.integer_constant_expression import parse_decimal_integer_literal
-from ..host.host_model import resolve_host_global, resolve_host_global_member
+from ..host.host_model import resolve_host_enum, resolve_host_global, resolve_host_global_member
 from ..js_compat import js_number_to_string
 from ..lexer.token_helpers import match_paren_from
 from ..lexer.token_kinds import TokenKind, VbaToken
 from ..parser.nodes import Span
+from ..runtime.vba_runtime import VBA_RUNTIME_CONSTANTS
 from ..symbols.symbol_model import qualified_procedure_key
 from ..types.type_inference import (
     VALUE_HELD,
@@ -559,11 +560,64 @@ def byref_variable_type_mismatch(
 # -- type compatibility ----------------------------------------------------
 
 
-def incompatibility_reason(expected_raw: str, actual: InferredArgumentType) -> str | None:
-    expected = normalize_type(expected_raw)
-    actual_type = normalize_type(actual.type_)
-    if not expected or not actual_type or expected == "variant" or actual_type == "variant":
+_RUNTIME_ENUM_NAMES: frozenset[str] | None = None
+
+
+def _get_runtime_enum_names() -> frozenset[str]:
+    global _RUNTIME_ENUM_NAMES
+    if _RUNTIME_ENUM_NAMES is None:
+        names: set[str] = set()
+        for item in VBA_RUNTIME_CONSTANTS:
+            item_type = item.get("type")
+            if item_type:
+                lower = item_type.lower()
+                if not is_known_scalar_type(lower) and lower != "variant" and lower != "object":
+                    names.add(lower)
+        _RUNTIME_ENUM_NAMES = frozenset(names)
+    return _RUNTIME_ENUM_NAMES
+
+
+def is_known_enum_type(
+    type_raw: str | None, member_ctx: MemberCompletionContext | None = None
+) -> bool:
+    """True when `type_raw` names a known VBA runtime, host, or project Enum.
+    In VBA (MS-VBAL 5.2.3.1.2), every Enum has underlying storage type Long."""
+    if not type_raw:
+        return False
+    trimmed = type_raw.strip()
+    if not trimmed:
+        return False
+    lower = normalize_type(trimmed)
+    if not lower:
+        return False
+    dot = lower.rfind(".")
+    bare = lower[dot + 1 :] if dot >= 0 else lower
+    if bare in _get_runtime_enum_names():
+        return True
+    if member_ctx is not None and (
+        resolve_host_enum(trimmed, member_ctx.model) is not None
+        or (dot >= 0 and resolve_host_enum(bare, member_ctx.model) is not None)
+    ):
+        return True
+    if member_ctx is not None and member_ctx.project_class_members is not None:
+        if any(
+            m.kind == "enum" and m.name.lower() == bare for m in member_ctx.project_class_members
+        ):
+            return True
+    return False
+
+
+def incompatibility_reason(
+    expected_raw: str,
+    actual: InferredArgumentType,
+    member_ctx: MemberCompletionContext | None = None,
+) -> str | None:
+    raw_expected = normalize_type(expected_raw)
+    raw_actual = normalize_type(actual.type_)
+    if not raw_expected or not raw_actual or raw_expected == "variant" or raw_actual == "variant":
         return None
+    expected = "long" if is_known_enum_type(expected_raw, member_ctx) else raw_expected
+    actual_type = "long" if is_known_enum_type(actual.type_, member_ctx) else raw_actual
     if actual_type == "error" and is_known_scalar_type(expected):
         return (
             "An Error Variant cannot be coerced to this scalar type. "
@@ -1133,7 +1187,7 @@ def validate_argument_types_for_signature(
                 actual.span,
             )
             continue
-        reason = incompatibility_reason(expected, actual)
+        reason = incompatibility_reason(expected, actual, member_ctx)
         if not reason:
             continue
         rule = (

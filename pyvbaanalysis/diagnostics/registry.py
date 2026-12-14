@@ -68,6 +68,7 @@ from .rules.base_class_members import check_base_class_member_clash
 from .rules.dead_code import (
     check_unreachable_code,
     check_unused_declarations,
+    check_unused_labels,
     check_unused_private_procedures,
 )
 from .rules.declaration_forms import check_declaration_forms
@@ -107,6 +108,7 @@ from .rules.deleted_settings import check_deleted_settings
 from .rules.dictionary_state import check_dictionary_state
 from .rules.directive_forms import check_directive_forms
 from .rules.doc_comments import check_doc_comments
+from .rules.empty_string_literal import check_empty_string_literals
 from .rules.document_names import check_document_names
 from .rules.duplicates import (
     check_ambiguous_bare_procedure_calls,
@@ -318,6 +320,7 @@ def _missing_scripting_reference(ctx: RulePassContext, push: PushFn) -> None:
             ]
         },
         push,
+        ctx.activity,
     )
 
 
@@ -348,6 +351,7 @@ def _missing_library_reference(ctx: RulePassContext, push: PushFn) -> None:
         ),
         lambda name: library_type_kind(name, ctx.opts) is not None
         or name.lower() in project_type_names(ctx.mod, ctx.activity, ctx.opts),
+        ctx.activity,
     )
 
 
@@ -749,7 +753,9 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     ),
     DiagnosticRuleEntry(
         name="propertyAccessorSignatures",
-        run=lambda ctx, push: check_property_accessor_signatures(ctx.source, ctx.mod, ctx.activity, push),
+        run=lambda ctx, push: check_property_accessor_signatures(
+            ctx.source, ctx.mod, ctx.activity, push, ctx.symbols
+        ),
     ),
     DiagnosticRuleEntry(
         name="parameterOrder",
@@ -929,6 +935,7 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     ),
     DiagnosticRuleEntry(
         name="meOutsideObjectModule",
+        block_headers=True,
         procedure_statements=lambda ctx, push: check_me_outside_object_module(ctx.module_kind, ctx.source, push),
     ),
     DiagnosticRuleEntry(
@@ -953,6 +960,7 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     ),
     DiagnosticRuleEntry(
         name="invalidPropertyUse",
+        block_headers=True,
         procedure_statements=lambda ctx, push: check_invalid_property_use(ctx.source, ctx.member_ctx, push),
     ),
     DiagnosticRuleEntry(
@@ -1156,6 +1164,7 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     ),
     DiagnosticRuleEntry(
         name="invalidParamArrayUse",
+        block_headers=True,
         procedure_statements=lambda ctx, push: check_param_array_use(
             ctx.source,
             callable_type_signatures_for(ctx.symbols, ctx.opts.project_procedures),
@@ -1320,6 +1329,14 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     DiagnosticRuleEntry(
         name="unreachableCode",
         run=lambda ctx, push: check_unreachable_code(ctx.source, ctx.mod, ctx.activity, push),
+    ),
+    DiagnosticRuleEntry(
+        name="unusedLabels",
+        run=lambda ctx, push: check_unused_labels(ctx.source, ctx.mod, ctx.activity, push),
+    ),
+    DiagnosticRuleEntry(
+        name="emptyStringLiterals",
+        run=lambda ctx, push: check_empty_string_literals(ctx.source, ctx.mod, ctx.activity, push),
     ),
     DiagnosticRuleEntry(
         name="docComments",

@@ -15,14 +15,26 @@ from ..setter_assignment import source_setter_assignment, invalid_setter_assignm
 from ..call_extraction import CallableTypeSignature
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from ...completion.member_access import MemberCompletionContext
 from ...conditional import ConditionalActivityTracker
 from ...constants.date_literal import date_literal_serial
+from ...flow.procedure_labels import statement_label_declaration
 from ...lexer.token_kinds import TokenKind
-from ...parser.nodes import LeafStatementNode, ProcedureNode, Span
+from ...parser.nodes import (
+    BodyNode,
+    DoBlockNode,
+    ForBlockNode,
+    IfBlockNode,
+    LeafStatementNode,
+    ProcedureNode,
+    Span,
+    VariableGroupNode,
+    WhileBlockNode,
+    is_leaf_statement,
+)
 from ...symbols.symbol_model import (
     ModuleSymbols,
     SymbolVisibility,
@@ -53,7 +65,7 @@ from ..model import VbaDiagnosticData
 from ..straight_line_values import ReachingAssignments, element_key, known_index, straight_line_assignments
 from ..walker import (
     ProcedureStatementVisitor,
-    for_each_statement_with_headers,
+    block_header_line_span,
     raw_expression_tokens,
     statement_and_branch_spans,
     token_name,
@@ -132,15 +144,53 @@ def check_argument_types(
             if first_named is None:
                 found: dict[str, int] = {}
                 first_named = found
+                saw_label = False
 
-                def record(node: LeafStatementNode) -> None:
-                    for tok in statement_tokens(source, node.span):
+                def record(span: Span, unsafe: bool) -> None:
+                    for tok in statement_tokens(source, span):
                         name = token_name(tok)
                         lowered = name.lower() if name else None
                         if lowered and lowered not in found:
-                            found[lowered] = node.span.start
+                            found[lowered] = -1 if unsafe else span.start
 
-                for_each_statement_with_headers(source, member.body, record, activity)
+                stack: list[
+                    tuple[Iterator[BodyNode], bool] | tuple[Span, Sequence[BodyNode], bool]
+                ] = [(iter(member.body), False)]
+                while stack:
+                    top = stack[-1]
+                    if len(top) == 3:
+                        header_span, branch_body, loop = top
+                        stack.pop()
+                        if activity is not None and activity.is_inactive(header_span):
+                            continue
+                        record(header_span, loop or saw_label)
+                        stack.append((iter(branch_body), loop))
+                        continue
+                    it, in_loop = top
+                    for node in it:
+                        if activity is not None and activity.is_inactive(node.span):
+                            continue
+                        if is_leaf_statement(node):
+                            if statement_label_declaration(source, node.span) is not None:
+                                saw_label = True
+                            record(node.span, in_loop or saw_label)
+                            continue
+                        if isinstance(node, VariableGroupNode):
+                            continue
+                        loop = in_loop or isinstance(
+                            node, (ForBlockNode, DoBlockNode, WhileBlockNode)
+                        )
+                        if isinstance(node, IfBlockNode):
+                            for branch in reversed(node.branches):
+                                stack.append((branch.header_span, branch.body, loop))
+                            break
+                        child = getattr(node, "body", None)
+                        if isinstance(child, list):
+                            record(block_header_line_span(source, node.span), loop or saw_label)
+                            stack.append((iter(child), loop))
+                            break
+                    else:
+                        stack.pop()
             return first_named.get(lower) == offset
 
         def visitor(stmt: LeafStatementNode) -> None:
@@ -237,10 +287,7 @@ def check_argument_types(
                     held_null=held_null,
                     held_number=held_number,
                 )
-            for member_call in (
-                *member_expression_calls(source, stmt.span, member_ctx),
-                *member_statement_calls(source, stmt.span, member_ctx),
-            ):
+            for member_call in member_expression_calls(source, stmt.span, member_ctx):
                 if member_call.call.name_span.start in setter_names:
                     continue
                 validate_argument_types_for_signature(
@@ -258,6 +305,25 @@ def check_argument_types(
                     held_null=held_null,
                     held_number=held_number,
                 )
+            for span in statement_and_branch_spans(stmt):
+                for member_call in member_statement_calls(source, span, member_ctx):
+                    if member_call.call.name_span.start in setter_names:
+                        continue
+                    validate_argument_types_for_signature(
+                        sig=member_call.signature,
+                        call=member_call.call,
+                        env=env,
+                        module_signatures=module_signatures,
+                        source_names=source_names,
+                        source=source,
+                        member_ctx=member_ctx,
+                        push=push_once,
+                        resolve_expression_type=resolve_expression_type,
+                        resolve_qualified_expression_type=resolve_qualified_expression_type,
+                        held_class_of=held_class_of,
+                        held_null=held_null,
+                        held_number=held_number,
+                    )
             # A single-line If's branch is a statement call too: `If x Then Sl Nothing`
             # (issue #254).
             for span in statement_and_branch_spans(stmt):

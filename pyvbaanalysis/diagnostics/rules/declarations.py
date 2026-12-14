@@ -72,7 +72,8 @@ from ...symbols.referenced_projects import (
     referenced_project_names,
     referenced_project_reached,
 )
-from ...symbols.symbol_model import ModuleSymbolKind, VbaProjectTypeKind
+from ...symbols.symbol_model import ModuleSymbolKind, ModuleSymbols, VbaProjectTypeKind
+from ...types.type_inference import def_type_of
 from ...types.type_names import is_known_scalar_type, normalize_type
 from ..const_expr import (
     collect_body_literal_integer_constants,
@@ -140,8 +141,7 @@ def _is_digit_started_token(tok: VbaToken) -> bool:
 
 
 def _first_line_span(source: str, span: Span) -> Span:
-    nl = source.find("\n", span.start)
-    return Span(span.start, span.end if nl == -1 else min(nl, span.end))
+    return block_header_line_span(source, span)
 
 
 # -- checkProcedureHeader --------------------------------------------------
@@ -625,15 +625,23 @@ def check_property_setter_value_parameters(source: str, mod: ModuleNode, activit
         if len(member.params) > 0 and not member.params[-1].param_array:
             value_param = member.params[-1]
             if member.proc_kind is ProcKind.PROPERTY_SET:
-                normalized = normalize_type(value_param.as_type)
-                if normalized and is_known_scalar_type(normalized):
+                if value_param.is_array:
                     push(
                         "propertySetScalarValue",
                         f"Property Set '{member.name}' final value parameter "
-                        f"'{value_param.name}' must be an object reference, but it is "
-                        f"declared As {value_param.as_type}.",
+                        f"'{value_param.name}' must be an object reference, not an array.",
                         declared_name_span(source, value_param.span, value_param.name),
                     )
+                else:
+                    normalized = normalize_type(value_param.as_type)
+                    if normalized and is_known_scalar_type(normalized):
+                        push(
+                            "propertySetScalarValue",
+                            f"Property Set '{member.name}' final value parameter "
+                            f"'{value_param.name}' must be an object reference, but it is "
+                            f"declared As {value_param.as_type}.",
+                            declared_name_span(source, value_param.span, value_param.name),
+                        )
             # A Property Let's value parameter may be any type, object types
             # included: `Property Let Item(ByVal v As Object)`, `As Worksheet` and
             # `As <project class>` all compile, and `h.Item = New Collection` calls
@@ -1131,7 +1139,7 @@ def check_invalid_as_type_names(source: str, mod: ModuleNode, activity: Conditio
     with_events_new_spans = _collect_with_events_declaration_spans(mod, activity, True)
     self_reporting_spans: list[Span] | None = None
     known_non_type_names = opts.known_non_type_names or frozenset()
-    variables: set[str] | None = None
+    variables: _DeclaredVariableScopes | None = None
     own_types: set[str] | None = None
     standard_modules: set[str] | None = None
     qualified_enum_types: set[str] | None = None
@@ -1305,8 +1313,8 @@ def check_invalid_as_type_names(source: str, mod: ModuleNode, activity: Conditio
             continue
         if ref.qualifier:
             if variables is None:
-                variables = _declared_variable_names(mod, activity)
-            if ref.qualifier.lower() in variables:
+                variables = _declared_variable_scopes(mod, activity)
+            if variables.has_in_scope(ref.qualifier.lower(), ref.span.start):
                 push(
                     "invalidAsTypeName",
                     f"'{ref.qualifier}' is a variable, and a variable never qualifies a type. This "
@@ -1448,21 +1456,46 @@ def type_name_qualifier_starts(source: str, mod: ModuleNode) -> frozenset[int]:
     )
 
 
-def _declared_variable_names(mod: ModuleNode, activity: ConditionalActivityTracker | None) -> set[str]:
-    """The variables the module declares, at module level or in a procedure, lowercased."""
-    out: set[str] = set()
+@dataclass(frozen=True, slots=True)
+class _DeclaredVariableScopes:
+    module_vars: set[str]
+    proc_vars: list[tuple[Span, set[str]]]
 
-    def add(group: VariableGroupNode) -> None:
+    def has_in_scope(self, name: str, offset: int) -> bool:
+        if name in self.module_vars:
+            return True
+        for span, names in self.proc_vars:
+            if span.start <= offset <= span.end:
+                return name in names
+        return False
+
+
+def _declared_variable_scopes(
+    mod: ModuleNode, activity: ConditionalActivityTracker | None
+) -> _DeclaredVariableScopes:
+    """The variables the module declares, scoped to module level or their enclosing
+    procedure, lowercased."""
+    module_vars: set[str] = set()
+    proc_vars: list[tuple[Span, set[str]]] = []
+
+    def add_to(target: set[str], group: VariableGroupNode) -> None:
         if not group.is_const:
             for decl in group.declarations:
-                out.add(decl.name.lower())
+                target.add(decl.name.lower())
 
     for member in active_module_members(mod, activity):
         if isinstance(member, VariableGroupNode):
-            add(member)
+            add_to(module_vars, member)
         elif isinstance(member, ProcedureNode):
-            for_each_variable_group(member.body, add, activity)
-    return out
+            locals_: set[str] = {param.name.lower() for param in member.params}
+
+            def collect_local(group: VariableGroupNode, _locals: set[str] = locals_) -> None:
+                add_to(_locals, group)
+
+            for_each_variable_group(member.body, collect_local, activity)
+            if locals_:
+                proc_vars.append((member.span, locals_))
+    return _DeclaredVariableScopes(module_vars=module_vars, proc_vars=proc_vars)
 
 
 # -- checkDimInitializer ---------------------------------------------------
@@ -2158,14 +2191,17 @@ def check_udt_parameter_constraints(mod: ModuleNode, activity: ConditionalActivi
 
 def check_parameter_order(source: str, mod: ModuleNode, activity: ConditionalActivityTracker | None, push: PushFn) -> None:
     for member in active_module_members(mod, activity):
-        if not isinstance(member, ProcedureNode):
+        if not isinstance(member, (ProcedureNode, DeclareNode)):
             continue
         params = member.params
         has_optional = any(p.optional for p in params)
         # The final parameter of a Property Let/Set is the assigned value: mandatory by
         # definition and exempt from the required-after-optional rule (MS-VBAL 5.3.1.5),
         # so an Optional index parameter may legally precede it.
-        last_is_value_param = member.proc_kind in (ProcKind.PROPERTY_LET, ProcKind.PROPERTY_SET)
+        last_is_value_param = isinstance(member, ProcedureNode) and member.proc_kind in (
+            ProcKind.PROPERTY_LET,
+            ProcKind.PROPERTY_SET,
+        )
         optional_seen = False
         for i, p in enumerate(params):
             array_as_type = _parameter_array_as_type_syntax_hit(source, p)
@@ -2243,11 +2279,30 @@ def _property_procedure_label(kind: ProcKind) -> str:
 
 
 def _property_parameter_type_mismatch(
-    expected: ParameterNode, actual: ParameterNode, index: int
+    expected: ParameterNode,
+    actual: ParameterNode,
+    index: int,
+    symbols: ModuleSymbols | None = None,
 ) -> str | None:
-    expected_type = normalize_type(expected.as_type) or "variant"
-    actual_type = normalize_type(actual.as_type) or "variant"
-    if expected_type == actual_type:
+    expected_type = normalize_type(expected.as_type)
+    if expected_type is None and not expected.type_suffix:
+        def_type = (
+            normalize_type(def_type_of(symbols, expected.name)) if symbols is not None else None
+        )
+        expected_type = def_type if def_type is not None else "variant"
+    actual_type = normalize_type(actual.as_type)
+    if actual_type is None and not actual.type_suffix:
+        def_type = (
+            normalize_type(def_type_of(symbols, actual.name)) if symbols is not None else None
+        )
+        actual_type = def_type if def_type is not None else "variant"
+    if not expected_type or not actual_type or expected_type == actual_type:
+        return None
+    if (
+        ("." in expected_type) != ("." in actual_type)
+        and expected_type[expected_type.rfind(".") + 1 :]
+        == actual_type[actual_type.rfind(".") + 1 :]
+    ):
         return None
     scalar_or_variant = (expected_type == "variant" or is_known_scalar_type(expected_type)) and (
         actual_type == "variant" or is_known_scalar_type(actual_type)
@@ -2261,7 +2316,9 @@ def _property_parameter_type_mismatch(
 
 
 def _property_index_parameter_mismatch(
-    get_params: list[ParameterNode], setter_index_params: list[ParameterNode]
+    get_params: list[ParameterNode],
+    setter_index_params: list[ParameterNode],
+    symbols: ModuleSymbols | None = None,
 ) -> str | None:
     if len(get_params) != len(setter_index_params):
         return (
@@ -2275,7 +2332,7 @@ def _property_index_parameter_mismatch(
             return f"Index parameter {i + 1} array shape must match."
         if _effective_passing_mode(expected) != _effective_passing_mode(actual):
             return f"Index parameter {i + 1} passing mode must match."
-        type_reason = _property_parameter_type_mismatch(expected, actual, i + 1)
+        type_reason = _property_parameter_type_mismatch(expected, actual, i + 1, symbols)
         if type_reason:
             return type_reason
         name_reason = _property_parameter_name_mismatch(expected, actual, i + 1)
@@ -2307,7 +2364,13 @@ def _property_parameter_name_mismatch(
     )
 
 
-def check_property_accessor_signatures(source: str, mod: ModuleNode, activity: ConditionalActivityTracker | None, push: PushFn) -> None:
+def check_property_accessor_signatures(
+    source: str,
+    mod: ModuleNode,
+    activity: ConditionalActivityTracker | None,
+    push: PushFn,
+    symbols: ModuleSymbols | None = None,
+) -> None:
     groups: dict[str, _PropertyAccessorGroup] = {}
     for member in active_module_members(mod, activity):
         if not isinstance(member, ProcedureNode) or member.proc_kind not in _PROPERTY_KINDS:
@@ -2324,25 +2387,20 @@ def check_property_accessor_signatures(source: str, mod: ModuleNode, activity: C
 
     for group in groups.values():
         if len(group.gets) == 0 and len(group.setters) == 2:
-            # A Let and a Set with no Get: their indexes keep one set of names
+            # A Let and a Set with no Get: their index parameters must match
             # (XLIDE issue #266, measured in Excel 16.0).
             first, second = group.setters
             first_indexes = first.params[:-1]
             second_indexes = second.params[:-1]
-            if len(first_indexes) == len(second_indexes):
-                for i in range(len(first_indexes)):
-                    name_reason = _property_parameter_name_mismatch(
-                        first_indexes[i], second_indexes[i], i + 1
-                    )
-                    if name_reason:
-                        push(
-                            "propertyAccessorSignatureMismatch",
-                            f"{_property_procedure_label(second.proc_kind)} '{second.name}' argument "
-                            f"list must match {_property_procedure_label(first.proc_kind)} "
-                            f"'{first.name}' before the final value parameter. {name_reason}",
-                            declared_name_span(source, second.span, second.name),
-                        )
-                        break
+            reason = _property_index_parameter_mismatch(first_indexes, second_indexes, symbols)
+            if reason is not None:
+                push(
+                    "propertyAccessorSignatureMismatch",
+                    f"{_property_procedure_label(second.proc_kind)} '{second.name}' argument "
+                    f"list must match {_property_procedure_label(first.proc_kind)} "
+                    f"'{first.name}' before the final value parameter. {reason}",
+                    declared_name_span(source, second.span, second.name),
+                )
             continue
         if len(group.gets) != 1:
             continue
@@ -2350,7 +2408,7 @@ def check_property_accessor_signatures(source: str, mod: ModuleNode, activity: C
         for setter in group.setters:
             if len(setter.params) == 0:
                 continue
-            reason = _property_index_parameter_mismatch(getter.params, setter.params[:-1])
+            reason = _property_index_parameter_mismatch(getter.params, setter.params[:-1], symbols)
             if reason is not None:
                 push(
                     "propertyAccessorSignatureMismatch",
@@ -2370,10 +2428,20 @@ def check_property_accessor_signatures(source: str, mod: ModuleNode, activity: C
             value_param = setter.params[-1]
             get_type = normalize_type(getter.return_type)
             if get_type is None and not getter.type_suffix:
-                get_type = "variant"
+                def_type = (
+                    normalize_type(def_type_of(symbols, getter.name))
+                    if symbols is not None
+                    else None
+                )
+                get_type = def_type if def_type is not None else "variant"
             value_type = normalize_type(value_param.as_type)
             if value_type is None and not value_param.type_suffix:
-                value_type = "variant"
+                def_type = (
+                    normalize_type(def_type_of(symbols, value_param.name))
+                    if symbols is not None
+                    else None
+                )
+                value_type = def_type if def_type is not None else "variant"
             # An object Get beside a Variant Let compiles: `Get M() As Collection`
             # with `Let M(ByVal v As Variant)` (XLIDE issue #414, measured in Excel
             # 16.0). A Collection Get with an Object Let does not.
@@ -2383,10 +2451,22 @@ def check_property_accessor_signatures(source: str, mod: ModuleNode, activity: C
                 and get_type != "variant"
                 and not is_known_scalar_type(get_type)
             )
+            same_qualified_type = (
+                get_type is not None
+                and value_type is not None
+                and (
+                    get_type == value_type
+                    or (
+                        ("." in get_type) != ("." in value_type)
+                        and get_type[get_type.rfind(".") + 1 :]
+                        == value_type[value_type.rfind(".") + 1 :]
+                    )
+                )
+            )
             if (
                 get_type is not None
                 and value_type is not None
-                and get_type != value_type
+                and not same_qualified_type
                 and not value_param.is_array
                 and not object_get_variant_let
             ):

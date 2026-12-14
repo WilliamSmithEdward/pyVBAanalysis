@@ -14,7 +14,14 @@ from ...lexer.token_kinds import TokenKind, VbaToken
 from ...parser.nodes import ModuleNode, ProcedureNode, Span, VariableGroupNode, iter_body_nodes, LeafStatementNode
 from ...symbols.project_index import FormControlInfo
 from ..context import PushFn
-from ..walker import active_module_members, for_each_statement, statement_and_branch_spans, statement_tokens, token_name, token_text
+from ..walker import (
+    active_module_members,
+    for_each_statement,
+    statement_and_branch_spans,
+    statement_tokens_after_leading_label,
+    token_name,
+    token_text,
+)
 
 _Judged = Mapping[str, FormControlInfo]
 _DIGITS = re.compile(r"^[0-9]+\Z")
@@ -30,9 +37,14 @@ def check_form_contents(source: str, mod: ModuleNode, controls: Sequence[FormCon
         available = {name: control for name, control in known.items() if not _declares_name(proc, name)}
 
         def visit(stmt: LeafStatementNode) -> None:
-            for span in statement_and_branch_spans(stmt):
-                toks = statement_tokens(source, span)
-                start = 2 if token_text(_at(toks, 0)) == "me" and _raw(toks, 1) == "." else 0
+            seen: set[str] = set()
+            spans = statement_and_branch_spans(stmt)
+            is_single_line_if = len(spans) > 1
+            for s, span in enumerate(spans):
+                toks = statement_tokens_after_leading_label(source, span)
+                start = 1 if token_text(_at(toks, 0)) == "let" else 0
+                if token_text(_at(toks, start)) == "me" and _raw(toks, start + 1) == ".":
+                    start += 2
                 for i in range(len(toks)):
                     control = _named_control(toks, i, available)
                     if control is None or _raw(toks, i + 1) != ".":
@@ -43,6 +55,12 @@ def check_form_contents(source: str, mod: ModuleNode, controls: Sequence[FormCon
                     def at(end: int) -> Span:
                         return Span(span.start + toks[i].start, span.start + toks[end].end)
 
+                    def report_once(rule: str, message: str, range_: Span) -> None:
+                        key = f"{rule}:{range_.start}:{range_.end}"
+                        if key not in seen:
+                            seen.add(key)
+                            push(rule, message, range_)
+
                     if is_list and i == start and member == "listindex" and _raw(toks, i + 3) == "=":
                         rhs = toks[i + 4:]
                         r = 2 if token_text(_at(rhs, 0)) == "me" and _raw(rhs, 1) == "." else 0
@@ -50,18 +68,18 @@ def check_form_contents(source: str, mod: ModuleNode, controls: Sequence[FormCon
                         same_count = len(rhs) == r + 3 and name is not None and name.lower() == control.name.lower() and _raw(rhs, r + 1) == "." and token_text(_at(rhs, r + 2)) == "listcount"
                         value = _signed_literal(rhs)
                         if same_count or (value is not None and value < -1):
-                            push("hostPropertyValueOutOfRange", f"ListIndex runs from -1 to {control.name}.ListCount - 1; this value is outside it. This will raise Run-time error '380': Could not set the ListIndex property. Invalid property value.", at(len(toks) - 1))
+                            report_once("hostPropertyValueOutOfRange", f"ListIndex runs from -1 to {control.name}.ListCount - 1; this value is outside it. This will raise Run-time error '380': Could not set the ListIndex property. Invalid property value.", at(len(toks) - 1))
                     if ((is_list and member in ("list", "selected")) or (control.type == "MSForms.MultiPage" and member == "pages")) and _raw(toks, i + 3) == "(":
                         close = match_paren_from(toks, i + 3)
                         index = _signed_literal(toks[i + 4:close]) if close > 0 else None
                         if index is None or index >= 0:
                             continue
                         if member == "pages":
-                            push("runtimeArgumentValue", "Pages indexes start at 0. This will raise Run-time error '5': Invalid procedure call or argument.", at(close))
+                            report_once("runtimeArgumentValue", "Pages indexes start at 0. This will raise Run-time error '5': Invalid procedure call or argument.", at(close))
                         elif member == "selected" and control.type == "MSForms.ListBox" and _raw(toks, close + 1) == "=":
-                            push("hostPropertyValueOutOfRange", "Selected indexes start at 0. This will raise Run-time error '380': Could not set the Selected property. Invalid property value.", at(close))
-                        elif member == "list" and i != start:
-                            push("hostPropertyValueOutOfRange", "List row indexes start at 0. This will raise Run-time error '381': Could not get the List property. Invalid property array index.", at(close))
+                            report_once("hostPropertyValueOutOfRange", "Selected indexes start at 0. This will raise Run-time error '380': Could not set the Selected property. Invalid property value.", at(close))
+                        elif member == "list" and not (is_single_line_if and s == 0) and i != start and _raw(toks, close + 1) != "=":
+                            report_once("hostPropertyValueOutOfRange", "List row indexes start at 0. This will raise Run-time error '381': Could not get the List property. Invalid property array index.", at(close))
 
         for_each_statement(proc.body, visit, activity)
 

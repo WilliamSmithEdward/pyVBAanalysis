@@ -38,6 +38,7 @@ from ...types.type_inference import source_identifier_binding
 from ..context import PushFn
 from ..walker import (
     active_module_members,
+    block_header_line_span,
     for_each_variable_group,
     is_inactive_node,
     token_name,
@@ -86,11 +87,11 @@ def check_local_declaration_order(
             for decl in group.declarations:
                 key = decl.name.lower()
                 if not is_inactive_node(activity, decl) and key not in declarations:
-                    last_declaration = max(last_declaration, group.span.start)
+                    last_declaration = max(last_declaration, decl.span.start)
                     declarations[key] = _LocalDeclaration(
                         name=decl.name,
                         name_span=decl.name_span if decl.name_span is not None else decl.span,
-                        start=group.span.start,
+                        start=decl.span.start,
                         is_const=group.is_const,
                     )
 
@@ -98,8 +99,8 @@ def check_local_declaration_order(
         if len(declarations) == 0:
             continue
         params = {param.name.lower() for param in member.params}
-        header_end = source.find("\n", member.span.start)
-        body_start = member.span.end if header_end < 0 else header_end
+        # Skip the entire procedure header, including line-continued parameter defaults.
+        body_start = block_header_line_span(source, member.span).end
         if tokens is None:
             tokens = tokenize_cached(source)
         toks = tokens
@@ -127,8 +128,14 @@ def check_local_declaration_order(
 
         i = first_token_at_or_after(toks, body_start)
         while i < len(toks) and toks[i].start < last_declaration:
-            tok = toks[i]
+            idx = i
+            tok = toks[idx]
             i += 1
+            # Compiler directives (#Const, #If, #ElseIf) live in a separate namespace.
+            if tok.raw_text == "#" and (idx == 0 or toks[idx - 1].kind is TokenKind.NEWLINE):
+                while i < len(toks) and toks[i].kind is not TokenKind.NEWLINE:
+                    i += 1
+                continue
             name = token_name(tok) if tok.kind is TokenKind.IDENTIFIER else None
             key = name.lower() if name is not None else None
             declaration = declarations.get(key) if key else None
@@ -200,6 +207,24 @@ def _is_value_use(tokens: Sequence[VbaToken], i: int) -> bool:
         return False
     if after is not None and after.raw_text == ":=":
         return False
+    # Comma-separated label targets in `On expr GoTo L1, L2` / `On expr GoSub L1, L2`.
+    if before is not None and before.raw_text == ",":
+        k = i - 2
+        while (
+            k >= 0
+            and tokens[k].kind is not TokenKind.NEWLINE
+            and tokens[k].kind is not TokenKind.COLON
+        ):
+            w = token_text(tokens[k])
+            if w in ("goto", "gosub"):
+                return False
+            if (
+                tokens[k].raw_text != ","
+                and tokens[k].kind is not TokenKind.IDENTIFIER
+                and tokens[k].kind is not TokenKind.INTEGER_LITERAL
+            ):
+                break
+            k -= 1
     # `Label:` at the start of a line, and `Label$:` with a type character
     # (measured in Excel 16.0).
     at_line_start = before is None or before.kind is TokenKind.NEWLINE

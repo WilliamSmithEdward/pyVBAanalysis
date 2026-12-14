@@ -15,6 +15,10 @@ from ..js_compat import JS_WHITESPACE, js_trim
 from ..parser.nodes import Span
 
 _XLIDE_DIRECTIVE_RE = re.compile(r"^'+\s*@xlide-\S", re.IGNORECASE)
+_RUBBERDUCK_MEMBER_ANNOTATION_RE = re.compile(
+    r"^'[ \t]*@(?:entrypoint|description|defaultmember|enumerator|excelhotkey|variabledescription|ignore|ignoretest|testmethod|testinitialize|testcleanup|moduleinitialize|modulecleanup)(?=$|\s|\()",
+    re.IGNORECASE,
+)
 # ASCII: JavaScript's `\b` and case-insensitive matching are ASCII-only.
 _HAS_TAG_RE = re.compile(
     r"<(summary|param|returns|remarks|example|signature)\b", re.IGNORECASE | re.ASCII
@@ -123,18 +127,28 @@ def _is_ordinary_comment(trimmed: str) -> bool:
     return trimmed.startswith("'") and not trimmed.startswith("'''")
 
 
+def is_member_directive_comment(trimmed: str) -> bool:
+    """xlide's own directive comments (analysis suppressions and test markers) and
+    Rubberduck member annotations (`'@EntryPoint`, `'@Description`, `'@Ignore`,
+    etc.) are transparent to the doc scans: a `'''` block attaches to its member
+    through them, whatever order the comment grammars stack in. Module-level
+    annotations (`'@Folder`, `'@PredeclaredId`, `'@IgnoreModule`) stay module
+    boundaries, and any other intervening line still detaches the block."""
+    return _is_ordinary_comment(trimmed) and (
+        _XLIDE_DIRECTIVE_RE.match(trimmed) is not None
+        or _RUBBERDUCK_MEMBER_ANNOTATION_RE.match(trimmed) is not None
+    )
+
+
 def is_xlide_directive_comment(trimmed: str) -> bool:
-    """xlide's own directive comments, analysis suppressions and test markers, are
-    transparent to the doc scans: a `'''` block attaches to its member through them,
-    whatever order the comment grammars stack in. Any OTHER intervening line still
-    detaches the block."""
+    """Backward-compatible alias for xlide's own directive comments."""
     return _is_ordinary_comment(trimmed) and _XLIDE_DIRECTIVE_RE.match(trimmed) is not None
 
 
 def attached_comments_start(source: str, decl_start: int) -> int:
     """Where the lines read as part of a declaration start: its `'''` doc comment
-    and xlide's directive lines, directly above it in any order. The declaration's
-    own line start when it has none.
+    and directive/member-annotation lines, directly above it in any order. The
+    declaration's own line start when it has none.
 
     Code that moves or deletes the declaration takes these with it; left behind,
     they would belong to whatever declaration came next.
@@ -142,7 +156,7 @@ def attached_comments_start(source: str, decl_start: int) -> int:
     start = line_start_at(source, decl_start)
     for previous, line in _preceding_lines(source, decl_start):
         trimmed = line.lstrip()
-        if not trimmed.startswith("'''") and not is_xlide_directive_comment(trimmed):
+        if not trimmed.startswith("'''") and not is_member_directive_comment(trimmed):
             break
         start = previous
     return start
@@ -175,9 +189,9 @@ def leading_doc_lines(source: str, decl_start: int) -> list[DocBlockLine]:
     lines: list[DocBlockLine] = []
     for previous_start, line in _preceding_lines(source, decl_start):
         trimmed = line.lstrip()
-        if is_xlide_directive_comment(trimmed):
-            # Suppression and test directives are the product's own grammar; the
-            # block attaches through them in any stacking order.
+        if is_member_directive_comment(trimmed):
+            # Suppression, test directives, and Rubberduck member annotations
+            # are transparent; the block attaches through them in any stacking order.
             if lines:
                 lines[-1].directives_start = previous_start
             continue

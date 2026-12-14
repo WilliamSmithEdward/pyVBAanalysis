@@ -172,14 +172,48 @@ def check_argument_shape(
 
             for call in expression_calls(source, stmt.span, module_signatures, source_names):
                 check_call(call)
-            statement_call = extract_call(source, stmt.span) or extract_qualified_call(
-                source, stmt.span, module_signatures, source_names
-            )
-            if statement_call is not None:
-                check_call(statement_call)
-            for bound in (*member_expression_calls(source, stmt.span, member_ctx), *member_statement_calls(source, stmt.span, member_ctx)):
-                if bound.source_parameters and bound.call.name_span.start not in setter_names and bound.call.name_span.start not in checked_targets:
-                    _validate_argument_shapes(bound.signature, bound.call, udt_names, env, resolve_type, resolve_qualified_type, resolve_shape, push_once, member_type)
+            for span in statement_and_branch_spans(stmt):
+                statement_call = extract_call(source, span) or extract_qualified_call(
+                    source, span, module_signatures, source_names
+                )
+                if statement_call is not None:
+                    check_call(statement_call)
+                for bound in member_statement_calls(source, span, member_ctx):
+                    if (
+                        not bound.source_parameters
+                        or bound.call.name_span.start in setter_names
+                        or bound.call.name_span.start in checked_targets
+                    ):
+                        continue
+                    checked_targets.add(bound.call.name_span.start)
+                    _validate_argument_shapes(
+                        bound.signature,
+                        bound.call,
+                        udt_names,
+                        env,
+                        resolve_type,
+                        resolve_qualified_type,
+                        resolve_shape,
+                        push_once,
+                        member_type,
+                    )
+            for bound in member_expression_calls(source, stmt.span, member_ctx):
+                if (
+                    bound.source_parameters
+                    and bound.call.name_span.start not in setter_names
+                    and bound.call.name_span.start not in checked_targets
+                ):
+                    _validate_argument_shapes(
+                        bound.signature,
+                        bound.call,
+                        udt_names,
+                        env,
+                        resolve_type,
+                        resolve_qualified_type,
+                        resolve_shape,
+                        push_once,
+                        member_type,
+                    )
 
         return visitor
 

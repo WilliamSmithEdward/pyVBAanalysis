@@ -240,10 +240,17 @@ def type_member_states_at(
             isinstance(node, StatementNode) and node.single_line_if_branches is not None
         ) or node.single_line_if_tail is True
         if single_line_if:
-            then = next((i for i, tok in enumerate(toks) if token_text(tok) == "then"), -1)
-            if then > 0:
-                forget(roots_in(toks[:then], subject))
-                branches[id(node)] = (node, _Branch(then=node.span.start + toks[then].start, states=states))
+            last_then = -1
+            for k in range(len(toks) - 1, -1, -1):
+                if token_text(toks[k]) == "then":
+                    last_then = k
+                    break
+            if last_then > 0:
+                forget(roots_in(toks[:last_then], subject))
+                branches[id(node)] = (
+                    node,
+                    _Branch(then=node.span.start + toks[last_then].start, states=states),
+                )
                 shared = True
             forget(roots_in(toks, subject))
             return
@@ -441,6 +448,7 @@ def _passed_whole(toks: Sequence[VbaToken], start: int, end: int) -> bool:
         prev is None
         or prev.raw_text == "("
         or prev.raw_text == ","
+        or prev.raw_text == ":="
         or prev.kind is TokenKind.IDENTIFIER
         or (prev.kind is TokenKind.KEYWORD and token_text(prev) == "call")
     )

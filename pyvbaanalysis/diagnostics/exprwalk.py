@@ -92,7 +92,9 @@ def for_each_expression_in_body(
         elif isinstance(node, IfBlockNode):
             # Arm statements live in the flat body, which the walk enters next.
             for branch in node.branches:
-                if branch.condition is not None:
+                if branch.condition is not None and not (
+                    activity is not None and activity.is_inactive(branch.header_span)
+                ):
                     for_each_sub_expression(branch.condition, visit)
         elif isinstance(node, ForBlockNode):
             # The body is entered next by the flat walk.

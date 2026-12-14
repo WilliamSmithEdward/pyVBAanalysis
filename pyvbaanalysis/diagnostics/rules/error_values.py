@@ -38,6 +38,9 @@ from ...lexer.token_helpers import match_paren_from, split_top_level_token_group
 from ...lexer.token_kinds import TokenKind, VbaToken
 from ...parser.nodes import (
     BodyNode,
+    DoBlockNode,
+    IfBlockNode,
+    IfBranchKind,
     ModuleNode,
     ProcKind,
     ProcedureNode,
@@ -54,6 +57,7 @@ from ..context import PushFn, statement_tokens
 from ..straight_line_values import ReachingAssignments, straight_line_assignments
 from ..walker import (
     active_module_members,
+    block_footer_line_span,
     block_header_line_span,
     statement_and_branch_spans,
     token_name,
@@ -369,8 +373,24 @@ def _check_procedure(
                     name = token_text(toks[call_name])
                     qualified = _raw_at(toks, call_name - 1) == "."
                     if not qualified and name in _VALUE_FUNCTIONS:
-                        use = f"an argument of {toks[call_name].raw_text}"
-                        error = "6" if name == "cbyte" else "13"
+                        # `CByte(CVErr(0..255))` fits in a Byte and does not overflow.
+                        tok2 = _at(toks, i + 2)
+                        tok2_val = (
+                            js_number(tok2.raw_text)
+                            if tok2 is not None and tok2.kind is TokenKind.INTEGER_LITERAL
+                            else None
+                        )
+                        cverr_fits_byte = (
+                            name == "cbyte"
+                            and token_text(_at(toks, i)) == "cverr"
+                            and _raw_at(toks, i + 1) == "("
+                            and _raw_at(toks, i + 3) == ")"
+                            and tok2_val is not None
+                            and 0 <= tok2_val <= 255
+                        )
+                        if not cverr_fits_byte:
+                            use = f"an argument of {toks[call_name].raw_text}"
+                            error = "6" if name == "cbyte" else "13"
                     elif not qualified and name in _FIRST_ARGUMENT_FUNCTIONS and call_slot == 0:
                         use = f"the first argument of {toks[call_name].raw_text}"
                     elif (
@@ -427,13 +447,14 @@ def _check_procedure(
                     reported_operator = end
             i = end
 
-    # `v = Range("A1").Value` after the error was written there, `v = a(1)`.
+    # `v = Range("A1").Value` or `Let v = Range("A1").Value` after the error was written there, `v = a(1)`.
     def note_given(toks: Sequence[VbaToken], held: ReachingAssignments | None) -> None:
-        name = token_name(_at(toks, 0))
+        offset = 1 if token_text(_at(toks, 0)) == "let" else 0
+        name = token_name(_at(toks, offset))
         lower = name.lower() if name else None
-        if not lower or _raw_at(toks, 1) != "=" or not variant_local(lower):
+        if not lower or _raw_at(toks, offset + 1) != "=" or not variant_local(lower):
             return
-        value = list(toks[2:])
+        value = list(toks[offset + 2 :])
         found = _error_operand(value, 0, held, variant_local, error_cells, option_base)
         if found is None:
             found = _array_literal_element(value, option_base)
@@ -447,10 +468,10 @@ def _check_procedure(
 
     # Upstream's recursive visit, on an explicit stack: a block clears the known
     # cells as it is entered and again once its body is done.
-    stack: list[Iterator[BodyNode]] = [iter(member.body)]
+    stack: list[tuple[Iterator[BodyNode], DoBlockNode | None]] = [(iter(member.body), None)]
     while stack:
         entered = False
-        for node in stack[-1]:
+        for node in stack[-1][0]:
             if activity is not None and activity.is_inactive(node.span):
                 continue
             if not is_leaf_statement(node):
@@ -465,7 +486,16 @@ def _check_procedure(
                         for item in body
                     )
                     check(header_span, statement_tokens(source, header_span), held_at(node), True, literal_case)
-                    stack.append(iter(body))
+                    if isinstance(node, IfBlockNode):
+                        for branch in node.branches:
+                            if branch.branch_kind is IfBranchKind.ELSE_IF:
+                                check(
+                                    branch.header_span,
+                                    statement_tokens(source, branch.header_span),
+                                    held_at(node),
+                                    True,
+                                )
+                    stack.append((iter(body), node if isinstance(node, DoBlockNode) else None))
                     entered = True
                     break
                 continue
@@ -480,13 +510,18 @@ def _check_procedure(
                     then = next((k for k, tok in enumerate(toks) if token_text(tok) == "then"), -1)
                     check(span, toks[: then + 1], held_at(node), True)
                 else:
-                    check(span, toks, held_at(node), False)
+                    check(span, toks, held_at(node), token_text(_at(toks, 0)) == "elseif")
             own = statement_tokens(source, node.span)
             note_given(own, held_at(node))
             error_cells = _next_error_cells(own, error_cells)
         if entered:
             continue
-        stack.pop()
+        _done_iter, do_node = stack.pop()
+        if do_node is not None:
+            footer = block_footer_line_span(source, do_node.span)
+            foot_toks = statement_tokens(source, footer)
+            if token_text(_at(foot_toks, 0)) == "loop" and token_text(_at(foot_toks, 1)) in ("while", "until"):
+                check(footer, foot_toks, held_at(do_node), True)
         if stack:
             error_cells = {}
 

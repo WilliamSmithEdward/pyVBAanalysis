@@ -33,7 +33,7 @@ from ...constants.integer_constant_expression import IntegerConstantLookup, reso
 from ...host.host_model import HostObjectModel
 from ...js_compat import JS_WHITESPACE, js_number, js_number_to_string
 from ...lexer.token_kinds import TokenKind, VbaToken
-from ...parser.nodes import LeafStatementNode, ModuleNode, ProcedureNode, Span
+from ...parser.nodes import LeafStatementNode, ModuleNode, ProcedureNode, Span, StatementNode
 from ...runtime.vba_runtime import resolve_runtime_function
 from ...symbols.symbol_model import ModuleSymbols, VbaSymbol, VbaSymbolKind
 from ...types.type_inference import known_local_literal_values_at, type_environment_for, with_known_locals
@@ -66,6 +66,7 @@ from ..walker import (
     match_paren_from,
     pluralize_count,
     raw_expression_tokens,
+    statement_and_branch_spans,
     statement_tokens_after_leading_label,
     token_name,
     token_text,
@@ -144,24 +145,32 @@ def check_type_field_arrays(
             values_at: Callable[..., Mapping[str, object]] = values_at,
             states_at: MemberStatesAt | None = states_at,
         ) -> None:
-            toks = statement_tokens_after_leading_label(source, stmt.span)
             lookup = with_known_locals(constants, values_at(stmt))  # type: ignore[arg-type]
-            for span, message, rule in _len_of_arrays(
-                stmt.span, toks, symbols, member, types, subject, source_names, value_type
-            ):
-                push(rule, message, span)
-            if states_at is None or token_text(_at(toks, 0)) in ("redim", "erase"):
-                return  # a ReDim's bounds are not subscripts
-            for i in range(len(toks)):
-                root = type_root_at(toks, i, symbols, member, types, subject)
-                states = states_at(stmt, stmt.span.start + toks[i].start) if root is not None else None
-                hit = (
-                    _chain_violation(stmt.span, toks, i, field_chain(toks, root, types), states, lookup)
-                    if root is not None and states is not None
-                    else None
+            is_single_line_if = isinstance(stmt, StatementNode) and bool(stmt.single_line_if_branches)
+            for span in statement_and_branch_spans(stmt):
+                raw_toks = statement_tokens_after_leading_label(source, span)
+                then_index = (
+                    next((k for k, tok in enumerate(raw_toks) if token_text(tok) == "then"), -1)
+                    if is_single_line_if and span is stmt.span
+                    else -1
                 )
-                if hit is not None:
-                    push(hit.rule or "arraySubscriptOutOfBounds", hit.message, hit.span)
+                toks = raw_toks[: then_index + 1] if then_index >= 0 else raw_toks
+                for hit_span, message, rule in _len_of_arrays(
+                    span, toks, symbols, member, types, subject, source_names, value_type
+                ):
+                    push(rule, message, hit_span)
+                if states_at is None or token_text(_at(toks, 0)) in ("redim", "erase"):
+                    continue  # a ReDim's bounds are not subscripts
+                for i in range(len(toks)):
+                    root = type_root_at(toks, i, symbols, member, types, subject)
+                    states = states_at(stmt, span.start + toks[i].start) if root is not None else None
+                    hit = (
+                        _chain_violation(span, toks, i, field_chain(toks, root, types), states, lookup)
+                        if root is not None and states is not None
+                        else None
+                    )
+                    if hit is not None:
+                        push(hit.rule or "arraySubscriptOutOfBounds", hit.message, hit.span)
 
         walk_with_subjects(source, member.body, activity, symbols, member, types, None, visit)
 
@@ -235,12 +244,27 @@ def _bound_violation(
     assert isinstance(shape, FixedArrayBound)
     close = match_paren_from(toks, start - 1)
     dimension = toks[step.at + 2 : close] if after == "," and close > step.at + 2 else []
-    value = (
-        js_number(dimension[0].raw_text)
+    dim_raw = (
+        re.sub(r"[%&^]$", "", dimension[0].raw_text)
         if len(dimension) == 1 and dimension[0].kind is TokenKind.INTEGER_LITERAL
         else None
     )
-    if value is None or 1 <= value <= len(shape.dims):
+    value: float | None
+    if dim_raw is None:
+        value = None
+    elif dim_raw[:2].lower() == "&h":
+        try:
+            value = float(int(dim_raw[2:], 16))
+        except ValueError:
+            value = math.nan
+    elif dim_raw[:2].lower() == "&o":
+        try:
+            value = float(int(dim_raw[2:], 8))
+        except ValueError:
+            value = math.nan
+    else:
+        value = js_number(dim_raw)
+    if value is None or not math.isfinite(value) or (1 <= value <= len(shape.dims)):
         return None
     return SubscriptHit(
         span=Span(span.start + dimension[0].start, span.start + dimension[0].end),

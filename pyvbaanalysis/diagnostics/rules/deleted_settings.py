@@ -23,7 +23,7 @@ from ...conditional import ConditionalActivityTracker
 from ...flow.procedure_labels import statement_label_declaration
 from ...lexer.token_helpers import match_paren_from, split_top_level_token_groups
 from ...lexer.token_kinds import TokenKind, VbaToken
-from ...parser.nodes import BodyNode, ModuleNode, ProcedureNode, Span, is_leaf_statement
+from ...parser.nodes import BodyNode, ModuleNode, ProcedureNode, Span, StatementNode, is_leaf_statement
 from ..call_extraction import string_literal_value
 from ..context import PushFn
 from ..walker import active_module_members, is_inactive_node, statement_tokens_after_leading_label, token_text
@@ -68,13 +68,15 @@ def check_deleted_settings(
         # What the procedure deleted, as `app|section|key`, with `*` for all.
         gone: set[str] = set()
         resume_next = False
-        # Upstream recurses into each block between two clears; the None entry
-        # is the clear after a block's body.
-        stack: list[Iterator[BodyNode] | None] = [iter(member.body)]
+        # Upstream recurses into each block between two clears and restores
+        # resume_next on exit; a bool entry is the saved resume_next to restore
+        # and clear after a block's body.
+        stack: list[Iterator[BodyNode] | bool] = [iter(member.body)]
         while stack:
             top = stack[-1]
-            if top is None:
+            if isinstance(top, bool):
                 stack.pop()
+                resume_next = top
                 gone.clear()
                 continue
             node = next(top, None)
@@ -86,13 +88,25 @@ def check_deleted_settings(
             if not is_leaf_statement(node):
                 # A block may save or delete settings on one path only.
                 gone.clear()
+                saved_resume = resume_next
                 body = getattr(node, "body", None)
-                stack.append(None)
+                stack.append(saved_resume)
                 if isinstance(body, list):
                     stack.append(iter(body))
                 continue
             if statement_label_declaration(source, node.span):
                 gone.clear()
+            if isinstance(node, StatementNode) and node.single_line_if_branches:
+                for branch in node.single_line_if_branches:
+                    b_toks = statement_tokens_after_leading_label(source, branch)
+                    if (
+                        token_text(b_toks[0] if b_toks else None) == "on"
+                        and token_text(b_toks[1] if len(b_toks) > 1 else None) == "error"
+                        and token_text(b_toks[2] if len(b_toks) > 2 else None) == "resume"
+                    ):
+                        resume_next = True
+                gone.clear()
+                continue
             toks = statement_tokens_after_leading_label(source, node.span)
             head = token_text(toks[0] if toks else None)
             second = toks[1].raw_text if len(toks) > 1 else None

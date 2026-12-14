@@ -711,10 +711,16 @@ class _Parser:
         name = declared_name.name
         i = declared_name.next_index
         is_array = False
+        array_bounds: str | None = None
         ti = _at(tokens, i)
         if ti is not None and ti.raw_text == "(":
             is_array = True
-            i = self._skip_parens(tokens, i)
+            close = self._match_paren(tokens, i)
+            close_tok = _at(tokens, close)
+            if close_tok is not None and close_tok.raw_text == ")":
+                bounds = self._source[ti.end : close_tok.start].strip()
+                array_bounds = bounds or None
+            i = close + 1
         as_type: str | None = None
         fixed_length: str | None = None
         has_as_clause = False
@@ -734,6 +740,7 @@ class _Parser:
             as_type=as_type,
             fixed_length=fixed_length,
             is_array=is_array,
+            array_bounds=array_bounds,
         )
 
     def _is_type_field_statement(self, stmt: LogicalStatement) -> bool:
@@ -1451,14 +1458,23 @@ class _Parser:
         name = self._simple_name_from_token(name_token)
         if not name:
             return None
+        # Optional adjacent type-declaration suffix: `For i% = 1 To 10`.
+        assert name_token is not None
+        maybe_suffix = _at(tokens, index + 1)
+        after_index = (
+            index + 2
+            if maybe_suffix is not None
+            and maybe_suffix.start == name_token.end
+            and is_type_declaration_suffix(maybe_suffix.raw_text)
+            else index + 1
+        )
         if opener == "foreach":
-            if token_word(_at(tokens, index + 1)) != "in":
+            if token_word(_at(tokens, after_index)) != "in":
                 return None
         else:
-            nt = _at(tokens, index + 1)
+            nt = _at(tokens, after_index)
             if nt is None or nt.raw_text != "=":
                 return None
-        assert name_token is not None
         return (name, Span(name_token.start, name_token.end))
 
     def _for_each_source_expression(self, stmt: LogicalStatement) -> tuple[str, Span] | None:
@@ -1479,12 +1495,25 @@ class _Parser:
         if token_word(_at(tokens, 0)) != "next":
             return []
         out: list[tuple[str, Span]] = []
-        for i in range(1, len(tokens), 2):
-            name = self._simple_name_from_token(tokens[i])
-            separator = _at(tokens, i + 1)
-            if not name or (separator is not None and separator.raw_text != ","):
+        i = 1
+        while i < len(tokens):
+            name_token = tokens[i]
+            name = self._simple_name_from_token(name_token)
+            if not name:
                 return []
-            out.append((name, Span(tokens[i].start, tokens[i].end)))
+            next_index = i + 1
+            maybe_suffix = _at(tokens, next_index)
+            if (
+                maybe_suffix is not None
+                and maybe_suffix.start == name_token.end
+                and is_type_declaration_suffix(maybe_suffix.raw_text)
+            ):
+                next_index += 1
+            separator = _at(tokens, next_index)
+            if separator is not None and separator.raw_text != ",":
+                return []
+            out.append((name, Span(name_token.start, name_token.end)))
+            i = next_index + 1
         return out
 
     def _next_control_variable(self, stmt: LogicalStatement | None) -> tuple[str, Span] | None:

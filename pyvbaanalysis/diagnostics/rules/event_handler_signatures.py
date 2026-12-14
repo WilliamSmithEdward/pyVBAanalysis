@@ -186,18 +186,34 @@ def check_event_handler_signatures(
         if type_.kind == "enum"
     }
     for proc in procedures:
-        underscore = proc.name.rfind("_")
-        if underscore <= 0:
-            continue
-        prefix = proc.name[:underscore].lower()
-        # The VBE checks a handler only when its body holds a statement, a
-        # document's own handlers excepted.
-        if len(proc.body) == 0 and prefix not in document_prefixes:
-            continue
-        event_name = proc.name[underscore + 1 :].lower()
-        project_source = project_sources.get(prefix)
-        project_event = project_source[1].get(event_name) if project_source is not None else None
-        if project_source is not None and project_event is not None:
+        lower_name = proc.name.lower()
+        matched_project: tuple[str, tuple[str, dict[str, _Event]], _Event] | None = None
+        matched_host: tuple[str, _EventClass, _Event] | None = None
+        idx = lower_name.rfind("_")
+        while idx > 0:
+            prefix = lower_name[:idx]
+            event_name = lower_name[idx + 1 :]
+            ps = project_sources.get(prefix)
+            pe = ps[1].get(event_name) if ps is not None else None
+            if ps is not None and pe is not None:
+                matched_project = (prefix, ps, pe)
+                break
+            classes = sources.get(prefix)
+            for class_name in classes or []:
+                owner = _EVENTS_BY_CLASS[class_name.lower()]
+                event = owner.events.get(event_name)
+                if event is not None:
+                    matched_host = (prefix, owner, event)
+                    break
+            if matched_host is not None:
+                break
+            idx = lower_name.rfind("_", 0, idx)
+        if matched_project is not None:
+            matched_prefix, project_source, project_event = matched_project
+            # The VBE checks a handler only when its body holds a statement, a
+            # document's own handlers excepted.
+            if len(proc.body) == 0 and matched_prefix not in document_prefixes:
+                continue
             problem = _mismatch(
                 proc,
                 project_event.typed
@@ -216,17 +232,11 @@ def check_event_handler_signatures(
                     proc.name_span if proc.name_span is not None else proc.span,
                 )
             continue
-        classes = sources.get(prefix)
-        found: tuple[_EventClass, _Event] | None = None
-        for class_name in classes or []:
-            owner = _EVENTS_BY_CLASS[class_name.lower()]
-            event = owner.events.get(event_name)
-            if event is not None:
-                found = (owner, event)
-                break
-        if found is None:
+        if matched_host is None:
             continue
-        owner, event = found
+        matched_prefix, owner, event = matched_host
+        if len(proc.body) == 0 and matched_prefix not in document_prefixes:
+            continue
         problem = _mismatch(
             proc,
             _parse_event_params(event.params),
@@ -250,7 +260,11 @@ def _project_events_of(
     """The events a project class declares, when a WithEvents variable's type
     names one: the project's types come before the libraries', as in VBA."""
     trimmed = js_trim(as_type) if as_type is not None else None
-    bare = trimmed[trimmed.rfind(".") + 1 :].lower() if trimmed is not None else None
+    # A library-qualified type (`Excel.Application`, `Word.Document`) names
+    # that library's class, never a same-named class in this project.
+    if not trimmed or "." in trimmed:
+        return None
+    bare = trimmed.lower()
     type_ = (
         next(
             (

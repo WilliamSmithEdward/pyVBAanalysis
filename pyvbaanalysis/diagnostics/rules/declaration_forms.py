@@ -20,13 +20,15 @@ was measured in Excel 16.0 (build 20326, 2026-09-25/26) with the message quoted.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 
 from ...conditional import ConditionalActivityTracker
 from ...constants.integer_constant_expression import parse_vba_integer_literal
-from ...js_compat import js_number, js_trim
+from ...js_compat import JS_WHITESPACE, js_number, js_trim
 from ...lexer.token_kinds import TokenKind, VbaToken
 from ...parser.nodes import (
+    DeclareNode,
     EnumNode,
     ModuleNode,
     ParameterNode,
@@ -55,12 +57,13 @@ _LONG_RANGE_MAX = 2147483647
 
 # A type-declaration suffix a float literal may end with (Single, Double, Currency).
 _FLOAT_TYPE_SUFFIXES = ("!", "#", "@")
+_ARRAY_BOUNDS_RE = re.compile(rf"^[{JS_WHITESPACE}]*\(([^)]*)\)")
 
 
 def check_declaration_forms(
     source: str, mod: ModuleNode, activity: ConditionalActivityTracker | None, push: PushFn
 ) -> None:
-    claimed_letters: dict[str, str] = {}
+    claimed_letters: dict[str, list[tuple[str, Span]]] = {}
     for member in active_module_members(mod, activity):
         if isinstance(member, ProcedureNode):
             for param in member.params:
@@ -68,6 +71,9 @@ def check_declaration_forms(
             for_each_variable_group(
                 member.body, lambda group: _check_group_names(source, group, push), activity
             )
+        elif isinstance(member, DeclareNode):
+            for param in member.params:
+                _check_parameter(source, param, push)
         elif isinstance(member, VariableGroupNode):
             _check_group_names(source, member, push)
         elif isinstance(member, EnumNode):
@@ -84,7 +90,7 @@ def check_declaration_forms(
                         declared_name_span(source, item.span, item.name),
                     )
         elif isinstance(member, StatementNode):
-            _check_deftype(source, member.span, claimed_letters, push)
+            _check_deftype(source, member.span, claimed_letters, activity, push)
 
 
 def _check_group_names(source: str, group: VariableGroupNode, push: PushFn) -> None:
@@ -94,6 +100,12 @@ def _check_group_names(source: str, group: VariableGroupNode, push: PushFn) -> N
 
 def _check_parameter(source: str, param: ParameterNode, push: PushFn) -> None:
     name_span = param.name_span if param.name_span is not None else param.span
+    if param.param_array and param.by_val:
+        push(
+            "arrayParameterForm",
+            f"ParamArray '{param.name}' cannot be ByVal.",
+            name_span,
+        )
     if param.is_array and param.by_val and not param.param_array:
         push(
             "arrayParameterForm",
@@ -107,6 +119,22 @@ def _check_parameter(source: str, param: ParameterNode, push: PushFn) -> None:
             "Variant or an intrinsic type with a default value.",
             name_span,
         )
+    if param.is_array and not param.param_array:
+        after_name = source[name_span.end : param.span.end]
+        parens = _ARRAY_BOUNDS_RE.search(after_name)
+        if parens is not None and len(js_trim(parens.group(1))) > 0:
+            push(
+                "arrayParameterForm",
+                f"Array parameter '{param.name}' cannot specify bounds; use '{param.name}()'.",
+                name_span,
+            )
+    if not param.optional and param.default_raw is not None:
+        push(
+            "parameterDefaultTypeMismatch",
+            f"Parameter '{param.name}' cannot have a default value unless it is Optional.",
+            name_span,
+        )
+        return
     if not param.optional or param.default_raw is None or param.is_array:
         return
     type_ = normalize_type(param.as_type)
@@ -164,7 +192,13 @@ def _check_bracketed_name(source: str, name: str, name_span: Span | None, push: 
         )
 
 
-def _check_deftype(source: str, span: Span, claimed: dict[str, str], push: PushFn) -> None:
+def _check_deftype(
+    source: str,
+    span: Span,
+    claimed: dict[str, list[tuple[str, Span]]],
+    activity: ConditionalActivityTracker | None,
+    push: PushFn,
+) -> None:
     """`DefLng A-Z` then `DefStr S`: every letter a Deftype names must be new.
 
     Letters are tracked across the module's Deftype statements in order.
@@ -189,18 +223,30 @@ def _check_deftype(source: str, span: Span, claimed: dict[str, str], push: PushF
             continue
         letters.append(upper)
     for letter in letters:
-        earlier = claimed.get(letter)
-        if earlier:
+        entries = claimed.get(letter)
+        earlier = (
+            next(
+                (
+                    entry
+                    for entry in entries
+                    if activity is None or not activity.mutually_exclusive(entry[1], span)
+                ),
+                None,
+            )
+            if entries is not None
+            else None
+        )
+        if earlier is not None:
             push(
                 "duplicateDeftype",
-                f"Letter '{letter}' already has a default type from '{earlier}' above; a letter "
+                f"Letter '{letter}' already has a default type from '{earlier[0]}' above; a letter "
                 "takes one Deftype statement. This is a VBE compile error: Duplicate Deftype "
                 "statement.",
                 absolute_span(span, first),
             )
             return
     for letter in letters:
-        claimed[letter] = statement
+        claimed.setdefault(letter, []).append((statement, span))
 
 
 def _js_math_round(value: float) -> float:

@@ -472,7 +472,22 @@ def _walk_list(
                 may_jump = condition_value(condition, _facts_from(current, source)) if condition is not None else True
                 jump_counts[target] = jump_counts.get(target, 0) + 1
                 if may_jump is not False:
-                    jumps[target] = [*jumps.get(target, []), current]
+                    cond_line = (
+                        statement_tokens_after_leading_label(source, node.span)
+                        if _single_line_if_branches(node) is not None
+                        else None
+                    )
+                    then_at = (
+                        next((idx for idx, tok in enumerate(cond_line) if token_text(tok) == "then"), -1)
+                        if cond_line is not None
+                        else -1
+                    )
+                    jump_state = (
+                        _without(current, _passed_whole(source, cond_line[: then_at + 1], node.span.start))
+                        if cond_line is not None and then_at > 0
+                        else current
+                    )
+                    jumps[target] = [*jumps.get(target, []), jump_state]
         if current is _UNREACHED:
             # After a guard that always leaves: nothing here runs (issue #273).
             _mark_unreachable(node, walk.dead)
@@ -1059,9 +1074,16 @@ def _after_statement(source: str, span: Span, before: ReachingAssignments) -> Re
             computed = _known_sum(value, before)
             if computed is None:
                 computed = _known_call(source, value, before, bare[0].lower())
-        held = before.get(copied) if copied is not None else None
-        if held is None:
-            held = computed if computed is not None else value
+        copied_value = before.get(copied) if copied is not None else None
+        target_type = _walk_declared.type(bare[0].lower()) if _walk_declared is not None else None
+        copy_allowed = copied_value is not None and not (
+            copied_value is VARIANT_EMPTY and target_type is not None and target_type != "variant"
+        )
+        held = (
+            copied_value
+            if copy_allowed and copied_value is not None
+            else (computed if computed is not None else value)
+        )
         after = with_reaching_value(after, bare[0].lower(), held)
     element = _element_assignment(toks, before) if _walk_elements else None
     if element is not None:
@@ -1360,12 +1382,26 @@ def _passed_whole(source: str, toks: Sequence[VbaToken], span_start: int) -> lis
         and _raw(_at(toks, head)) == "."
         and (_walk_with_collection if head == 0 else (_lower_name(_at(toks, 0)) or "") in _walk_collections)
     )
-    if collection:
-        return []
     read_only = _printed_arguments(toks)
     for lower, at in list(hits.items()):
         index = next((i for i, tok in enumerate(toks) if span_start + tok.start == at), -1)
-        if index >= 0 and (_library_function_argument(toks, index) or read_only(index)):
+        if index < 0:
+            continue
+        if collection:
+            # Top-level arguments of `k.Add a` / `k.Add(a)` are read-only, but
+            # arguments inside nested calls (`k.Add Mutate(d)`) can still be ByRef.
+            outer_paren = _raw(_at(toks, head + 2)) == "("
+            depth = 0
+            for k in range(head + 2, index):
+                raw_k = toks[k].raw_text
+                if raw_k == "(":
+                    depth += 1
+                elif raw_k == ")":
+                    depth = max(0, depth - 1)
+            if depth <= (1 if outer_paren else 0):
+                del hits[lower]
+                continue
+        if _library_function_argument(toks, index) or read_only(index):
             del hits[lower]
     return list(hits)
 
@@ -1373,8 +1409,10 @@ def _passed_whole(source: str, toks: Sequence[VbaToken], span_start: int) -> lis
 def _printed_arguments(toks: Sequence[VbaToken]) -> Callable[[int], bool]:
     """The tokens Debug.Print, Debug.Assert, `Print #` and `Write #` read and never
     write, up to the end of the statement or a one-line If's Else: `Debug.Print a`
-    leaves a as it was (issue #655, measured in Excel 16.0)."""
-    ranges: list[tuple[int, int]] = []
+    leaves a as it was (issue #655, measured in Excel 16.0).
+    Tokens inside nested call parentheses (`Debug.Print Mutate(d)`) are excluded
+    so ByRef mutations inside printed expressions are not dropped."""
+    read_only_indices: set[int] = set()
     i = 0
     while i < len(toks):
         word = token_text(toks[i])
@@ -1393,11 +1431,19 @@ def _printed_arguments(toks: Sequence[VbaToken]) -> Callable[[int], bool]:
             continue
         start = i + (3 if debug else 2)
         end = start
-        while end < len(toks) and toks[end].raw_text != ":" and token_text(toks[end]) != "else":
+        depth = 0
+        while end < len(toks) and (
+            depth > 0 or (toks[end].raw_text != ":" and token_text(toks[end]) != "else")
+        ):
+            if toks[end].raw_text == "(":
+                depth += 1
+            elif toks[end].raw_text == ")":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                read_only_indices.add(end)
             end += 1
-        ranges.append((start, end))
         i = end + 1
-    return lambda index: any(start <= index < end for start, end in ranges)
+    return lambda index: index in read_only_indices
 
 
 def _written_names(toks: Sequence[VbaToken]) -> set[str]:
@@ -1526,6 +1572,9 @@ def _facts_from(current: ReachingAssignments, source: str) -> ConditionFacts:
         return True if len(value) == 1 and token_text(value[0]) == "null" else None
 
     def is_empty(lower: str) -> bool | None:
+        t = declared.type(lower) if declared is not None else None
+        if t is not None and t != "variant":
+            return False
         if current.get(lower) is VARIANT_EMPTY:
             return True
         return False if _held_value(current, lower, declared) is not None else None

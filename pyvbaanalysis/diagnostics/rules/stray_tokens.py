@@ -77,7 +77,11 @@ def check_stray_characters(
             statement_head = tok
             # `#Const`, `#If` lines are directives; `Print #1, x` names a file.
             after_hash = tok.kind is TokenKind.DIRECTIVE
-        elif tok.kind is TokenKind.KEYWORD and token_text(tok) in ("then", "else"):
+        elif (
+            tok.kind is TokenKind.KEYWORD
+            and token_text(tok) in ("then", "else")
+            and (prior is None or prior.raw_text not in (".", "!"))
+        ):
             # A one-line If runs a statement after Then and another after Else:
             # `If x Then Debug.Print a; b` is a Print list (XLIDE issue #143).
             statement_head = None

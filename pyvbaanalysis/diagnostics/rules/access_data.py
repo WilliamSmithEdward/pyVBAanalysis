@@ -89,11 +89,9 @@ _LAST_WORD = re.compile(r"(\w+)[" + _WS + r"]*\Z", re.ASCII)
 _FIRST_WORD = re.compile(r"^[" + _WS + r"(]*([A-Za-z]+)")
 _READS_AS_SQL = re.compile(r"\b(?:from|into|set|values|where)\b", _FLAGS)
 _INSERT_SHAPE = re.compile(
-    r"^[" + _WS + r"]*insert[" + _WS + r"]+into[" + _WS + r"]+(?:\[[^\]]*\]|[^" + _WS + r"(]+)["
-    + _WS
-    + r"]*(?:\([^)]*\)["
-    + _WS
-    + r"]*)?(?:values|select)\b",
+    r"^[" + _WS + r"]*insert[" + _WS + r"]+into[" + _WS + r"]+(?:\[[^\]]*\]|[^" + _WS + r"(]+)"
+    r"(?:[" + _WS + r"]+in[" + _WS + r"]+(?:'[^']*'|\"[^\"]*\"))?"
+    r"[" + _WS + r"]*(?:\((?:\[[^\]]*\]|[^)\[])*\)[" + _WS + r"]*)?\(?[" + _WS + r"]*(?:values|select)\b",
     _FLAGS,
 )
 _INTO = re.compile(r"\binto\b", _FLAGS)
@@ -250,7 +248,7 @@ def _sql_problem(kind: str, sql: str) -> str | None:
     first = first_match.group(1).lower() if first_match is not None else None
     quotes = _open_quote(sql)
     if kind == "runsql":
-        if first == "select":
+        if first == "select" and _INTO.search(_outside_strings(sql)) is None:
             return (
                 f"RunSQL runs an action query, and \"{sql}\" is a SELECT. This will raise Run-time error "
                 "'2342': A RunSQL action requires an argument consisting of an SQL statement"
@@ -314,6 +312,12 @@ def _scan_strings(sql: str) -> tuple[str, bool]:
             outside.append(" ")
             i += 1
             continue
+        if ch == "[":
+            close = sql.find("]", i + 1)
+            if close > i:
+                outside.append(sql[i : close + 1])
+                i = close + 1
+                continue
         if ch == "'" or ch == '"':
             quote = ch
             outside.append(" ")

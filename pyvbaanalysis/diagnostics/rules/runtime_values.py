@@ -726,7 +726,9 @@ def _runtime_statement_value_hits(
         pattern_tok = toks[i + 1]
         if token_text(tok) == "like" and pattern_tok.kind is TokenKind.STRING_LITERAL:
             pattern = string_literal_value(pattern_tok.raw_text)
-            problem = _invalid_like_pattern(_utf16_units(pattern))
+            problem = _invalid_like_pattern(
+                _utf16_units(pattern), _OPTION_COMPARE_TEXT_RE.search(source) is not None
+            )
             # The matcher meets a bad list only with a character left to compare,
             # so the string matched decides it (issue #193).
             subject = _like_subject(toks, i, known_strings)
@@ -823,8 +825,33 @@ def _numeric_operand_before(toks: Sequence[VbaToken], index: int) -> int | float
             start -= 1
         if start < 0:
             return None
+        before_open = toks[start - 1] if start > 0 else None
+        if before_open is not None and (
+            before_open.kind is TokenKind.IDENTIFIER
+            or before_open.kind is TokenKind.BRACKETED_IDENTIFIER
+            or before_open.raw_text in (")", "]")
+            or (len(before_open.raw_text) == 1 and before_open.raw_text in "$%&!#@^")
+            or (
+                before_open.kind is TokenKind.KEYWORD
+                and token_text(before_open) not in _GROUPING_PREFIX_KEYWORDS
+            )
+        ):
+            return None
         return _numeric_literal_group_value(toks[start + 1 : end])
     return _numeric_literal_group_value([toks[end]])
+
+
+_OPTION_COMPARE_TEXT_RE = re.compile(
+    r"^[ \t]*Option[ \t]+Compare[ \t]+Text\b", re.IGNORECASE | re.MULTILINE | re.ASCII
+)
+
+_GROUPING_PREFIX_KEYWORDS = frozenset(
+    {
+        "if", "elseif", "then", "else", "while", "until", "case", "to", "step",
+        "and", "or", "xor", "eqv", "imp", "not", "mod", "is", "like", "return",
+        "print", "debug",
+    }
+)
 
 
 def _numeric_operand_after(toks: Sequence[VbaToken], index: int) -> int | float | None:
@@ -991,7 +1018,7 @@ def _char_list_has(char_list: Sequence[str], c: str) -> bool:
     return False
 
 
-def _invalid_like_pattern(pattern: Sequence[str]) -> str | None:
+def _invalid_like_pattern(pattern: Sequence[str], compare_text: bool = False) -> str | None:
     """Why a Like pattern (as UTF-16 code units) raises error 93, or None when it is well formed."""
     i = 0
     while i < len(pattern):
@@ -1004,9 +1031,17 @@ def _invalid_like_pattern(pattern: Sequence[str]) -> str | None:
         body = list(pattern[i + 1 : close])
         if body[:1] == ["!"]:
             body = body[1:]
-        for k in range(1, len(body) - 1):
-            if body[k] == "-" and body[k - 1] > body[k + 1]:
-                return f"has the reversed range {body[k - 1]}-{body[k + 1]}"
+        k = 1
+        while k + 1 < len(body):
+            if body[k] == "-":
+                lo = body[k - 1]
+                hi = body[k + 1]
+                reversed_ = lo.lower() > hi.lower() if compare_text else lo > hi
+                if reversed_:
+                    return f"has the reversed range {lo}-{hi}"
+                k += 3
+                continue
+            k += 1
         i = close + 1
     return None
 
@@ -1150,7 +1185,12 @@ def _runtime_argument_value_hits(
                 )
             )
             continue
-        null_character = first_canonical == "String" and len(call.slots) > 1 and is_null_slot(call.slots[1])
+        null_character = (
+            first_canonical == "String"
+            and not call.display_name.endswith("$")
+            and len(call.slots) > 1
+            and is_null_slot(call.slots[1])
+        )
         if null_character or (
             (first_canonical or "").lower() in _NULL_RETURNING and any(is_null_slot(slot) for slot in call.slots)
         ):
@@ -1332,8 +1372,8 @@ def _argument_relation_hit(
         if not present(3) or len(call.slots) > 5:
             return None
         rate, pmt, pv = value(0), value(1), value(2)
-        fv = value(3) if len(call.slots) >= 4 and present(4) else 0
-        type_ = value(4) if len(call.slots) >= 5 and present(5) else 0
+        fv = value(3) if len(call.slots) >= 4 and len(call.slots[3]) > 0 else 0
+        type_ = value(4) if len(call.slots) >= 5 and len(call.slots[4]) > 0 else 0
         if rate is None or pmt is None or pv is None or fv is None or type_ is None:
             return None
         if rate == 0:
@@ -1508,9 +1548,9 @@ def _date_add_past_maximum(
             count = _truncated(_numeric_literal_group_value(number_slot))
     if count is None or count == 0:
         return None
-    # The count is held as a Long: 2147483648 of any interval overflows (issue
-    # #332, measured in Excel 16.0).
-    if abs(count) > 2147483647:
+    # The count is held as a Long: outside [-2147483648, 2147483647] overflows
+    # (issue #332, measured in Excel 16.0).
+    if count < -2147483648 or count > 2147483647:
         first = number_slot[0]
         last = number_slot[-1]
         return _RuntimeArgumentValueHit(
@@ -1859,21 +1899,21 @@ def _specs_table(database_compare: tuple[int, ...]) -> dict[str, tuple[_RuntimeA
             ),
         ),
         "instrrev": (
-            _Spec("InStrRev", "Start", 2, overflow_type="Long", minimum=-1, disallowed=(0,)),
-            _Spec("InStrRev", "Compare", 3, overflow_type="Long", minimum=0),
+            _Spec("InStrRev", "Start", 2, minimum=-1, disallowed=(0,)),
+            _Spec("InStrRev", "Compare", 3, minimum=0),
         ),
-        "chr": (_Spec("Chr", "CharCode", 0, overflow_type="Long", minimum=0, maximum=255, string_suffix=True),),
-        "chrw": (_Spec("ChrW", "CharCode", 0, minimum=-32768, maximum=65535),),
+        "chr": (_Spec("Chr", "CharCode", 0, minimum=0, maximum=255, string_suffix=True),),
+        "chrw": (_Spec("ChrW", "CharCode", 0, minimum=-32768, maximum=65535, string_suffix=True),),
         "asc": (_Spec("Asc", "String", 0, empty_string_raises=True),),
         "ascw": (_Spec("AscW", "String", 0, empty_string_raises=True),),
         "sqr": (_Spec("Sqr", "Number", 0, minimum=0, fractional=True),),
         "log": (_Spec("Log", "Number", 0, exclusive_minimum=0, fractional=True),),
-        "monthname": (_Spec("MonthName", "Month", 0, overflow_type="Long", minimum=1, maximum=12),),
+        "monthname": (_Spec("MonthName", "Month", 0, minimum=1, maximum=12),),
         "weekdayname": (
-            _Spec("WeekdayName", "Weekday", 0, overflow_type="Long", minimum=1, maximum=7),
-            _Spec("WeekdayName", "FirstDayOfWeek", 2, overflow_type="Long", minimum=0, maximum=7),
+            _Spec("WeekdayName", "Weekday", 0, minimum=1, maximum=7),
+            _Spec("WeekdayName", "FirstDayOfWeek", 2, minimum=0, maximum=7),
         ),
-        "weekday": (_Spec("Weekday", "FirstDayOfWeek", 1, overflow_type="Long", minimum=0, maximum=7),),
+        "weekday": (_Spec("Weekday", "FirstDayOfWeek", 1, minimum=0, maximum=7),),
         "round": (_Spec("Round", "NumDigitsAfterDecimal", 1, minimum=0, maximum=22),),
         # No bound on the Year alone: _date_serial_past_maximum judges the whole
         # date the month and day carry it to (issue #189).
@@ -1882,14 +1922,14 @@ def _specs_table(database_compare: tuple[int, ...]) -> dict[str, tuple[_RuntimeA
             for k, parameter in enumerate(("Year", "Month", "Day"))
         ),
         "strcomp": (
-            _Spec("StrComp", "Compare", 2, overflow_type="Long", minimum=0, disallowed=database_compare),
+            _Spec("StrComp", "Compare", 2, minimum=0, disallowed=database_compare),
         ),
         "split": (
             _Spec("Split", "Limit", 2, minimum=-1),
             _Spec("Split", "Compare", 3, minimum=0),
         ),
         "strconv": (
-            _Spec("StrConv", "Conversion", 1, overflow_type="Long", accepts=_str_conv_conversion_any_locale),
+            _Spec("StrConv", "Conversion", 1, accepts=_str_conv_conversion_any_locale),
         ),
         "formatnumber": format_specs("FormatNumber"),
         "formatcurrency": format_specs("FormatCurrency"),
@@ -2002,9 +2042,11 @@ def _integer_argument_outside_bounds(
             return None
         name = token_name(toks[0])
         known_name = name.lower() if name is not None else None
-        # Asc(Empty) is Asc("") (issue #332, measured in Excel 16.0).
+        # Asc(Empty) is Asc("") (issue #332, measured in Excel 16.0); vbNullString is "".
         if known_name == "empty" and spec.canonical_name == "Asc":
             known: str | None = ""
+        elif known_name == "vbnullstring":
+            known = ""
         elif known_name is not None:
             known = known_strings.get(known_name)
         else:
@@ -2272,15 +2314,16 @@ def _runtime_conversion_value_hits(
         target = _CONVERSION_TARGETS.get(lower) or ("numeric" if number_slots is not None or prototype else None)
         if not target:
             continue
-        if toks[i + 1].raw_text != "(" or not is_bare_or_vba_qualified_intrinsic_call(toks, i):
+        open_idx = i + 2 if _raw_text_at(toks, i + 1) == "$" else i + 1
+        if _raw_text_at(toks, open_idx) != "(" or not is_bare_or_vba_qualified_intrinsic_call(toks, i):
             continue
         qualified = i >= 1 and toks[i - 1].raw_text == "."
         if not qualified and runtime_callable_source_shadowed(name, source_names):
             continue
-        close = match_paren_from(toks, i + 1)
+        close = match_paren_from(toks, open_idx)
         if close < 0:
             continue
-        split = split_arg_slots(toks[i + 2 : close], span.start)
+        split = split_arg_slots(toks[open_idx + 1 : close], span.start)
         if any(named_argument_slot(slot) is not None for slot in split.slots):
             continue
         if prototype:

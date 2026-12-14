@@ -32,6 +32,7 @@ from collections.abc import Callable, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
+from ...conditional import ConditionalActivityTracker
 from ...host.host_libraries import HOST_LIBRARY_NAMES
 from ...host.host_model import HostObjectModel
 from ...lexer.token_helpers import token_name
@@ -124,7 +125,7 @@ def _qualified_names_in(source: str, symbols: ModuleSymbols | None = None, proje
             continue
         # A member access further along a chain (`a.b.c`) is not a library
         # qualifier: `b` there is a member of whatever `a` is.
-        if i > 0 and toks[i - 1].raw_text == ".":
+        if i > 0 and toks[i - 1].raw_text in (".", "!"):
             continue
         type_qualifier = i > 0 and toks[i - 1].raw_text.lower() in ("as", "new", "implements")
         if not type_qualifier:
@@ -161,6 +162,7 @@ def check_missing_scripting_reference(
     referenced_libraries: Sequence[str] | None,
     project_types: AbstractSet[str],
     push: PushFn,
+    activity: ConditionalActivityTracker | None = None,
 ) -> None:
     """Module rule: an early-bound Scripting type in a project whose references are
     known and do not include the Scripting Runtime.
@@ -187,6 +189,13 @@ def check_missing_scripting_reference(
         if word != "as" and word != "new":
             i += 1
             continue
+        if i > 0 and toks[i - 1].raw_text in (".", "!"):
+            i += 1
+            continue
+        # `Name oldPath As Dictionary` is the file-rename statement, not a type clause.
+        if word == "as" and i >= 2 and toks[i - 2].raw_text.lower() == "name":
+            i += 1
+            continue
         at = i + 1
         if word == "as" and (raw_at(at) or "").lower() == "new":
             at += 1
@@ -211,13 +220,17 @@ def check_missing_scripting_reference(
         ):
             i += 1
             continue
+        span = Span(toks[at].start, (toks[at + 2] if qualified else toks[at]).end)
+        if activity is not None and activity.is_inactive(span):
+            i += 1
+            continue
         push(
             "missingLibraryReference",
             f"'{name}' is the Scripting Runtime's, which this project does not reference. Add a "
             "reference to Microsoft Scripting Runtime, or bind late: "
             f'Dim x As Object: Set x = CreateObject("Scripting.{name}"). This is a VBE compile '
             "error: User-defined type not defined.",
-            Span(toks[at].start, (toks[at + 2] if qualified else toks[at]).end),
+            span,
         )
         return
 
@@ -286,6 +299,7 @@ def check_missing_library_reference(
     project_visible_symbols: Sequence[VbaSymbol] | None = None,
     project: ProjectNames | None = None,
     is_type_name: Callable[[str], bool] = lambda _name: False,
+    activity: ConditionalActivityTracker | None = None,
 ) -> None:
     """Module rule: a type or constant qualified with an Office library the project
     does not reference.
@@ -313,8 +327,21 @@ def check_missing_library_reference(
     seen: set[str] = set()
     qualifiers: frozenset[str] | None = None
     judged = False
-    explicit = any(tok.kind is TokenKind.KEYWORD and tok.raw_text.lower() == "explicit" for tok in tokenize_cached(source))
+    tokens = [
+        tok
+        for tok in tokenize_cached(source)
+        if tok.kind is not TokenKind.COMMENT and tok.kind is not TokenKind.NEWLINE
+    ]
+    explicit = any(
+        tok.raw_text.lower() == "option"
+        and i + 1 < len(tokens)
+        and tokens[i + 1].raw_text.lower() == "explicit"
+        and not (activity is not None and activity.is_inactive(Span(tok.start, tokens[i + 1].end)))
+        for i, tok in enumerate(tokens)
+    )
     for found_library, member, span, type_qualifier in _qualified_names_in(source, symbols, project_visible_symbols):
+        if activity is not None and activity.is_inactive(span):
+            continue
         if not type_qualifier and not explicit:
             continue
         lower = found_library.lower()

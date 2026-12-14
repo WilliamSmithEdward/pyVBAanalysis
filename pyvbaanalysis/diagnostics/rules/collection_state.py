@@ -142,10 +142,13 @@ def _held_item_read(
 
 
 def _forget_collection(states: dict[str, _CollectionContents], lower: str) -> None:
-    """Stops following a name; what it named may now change unseen, so an element sharing it is no longer read."""
+    """Stops following a name and any aliases sharing its contents; what it named may now change unseen."""
     contents = states.get(lower)
     if contents is not None:
         contents.stale = True
+        for alias, held in list(states.items()):
+            if held is contents:
+                states.pop(alias, None)
     states.pop(lower, None)
 
 
@@ -1023,6 +1026,8 @@ class _CollectionLocals:
     plain_locals: set[str]
     # Lowercased Variant locals.
     variant_locals: set[str]
+    # Lowercased names declared explicitly `As Collection` / `As New Collection`.
+    typed_collection_locals: set[str]
 
 
 _TYPE_SUFFIX_NAME = re.compile(r"[%&^!#@$]\Z")
@@ -1032,6 +1037,7 @@ def _collection_locals(proc: ProcedureNode, activity: ConditionalActivityTracker
     new_locals: set[str] = set()
     plain_locals: set[str] = set()
     variant_locals: set[str] = set()
+    typed_collection_locals: set[str] = set()
 
     def visit(group: VariableGroupNode) -> None:
         if group.is_const or group.modifier.lower() == "static" or static_procedure:
@@ -1048,10 +1054,13 @@ def _collection_locals(proc: ProcedureNode, activity: ConditionalActivityTracker
             # Collection is: `o(1)` on it empty raises 5 (issue #415).
             if decl.is_array or (type_ != "collection" and not (type_ == "object" and not decl.is_new)):
                 continue
-            (new_locals if decl.is_new else plain_locals).add(decl.name.lower())
+            lower = decl.name.lower()
+            (new_locals if decl.is_new else plain_locals).add(lower)
+            if type_ == "collection":
+                typed_collection_locals.add(lower)
 
     for_each_variable_group(proc.body, visit, activity)
-    return _CollectionLocals(new_locals, plain_locals, variant_locals)
+    return _CollectionLocals(new_locals, plain_locals, variant_locals, typed_collection_locals)
 
 
 def _forget_mentioned(source: str, span: Span, states: dict[str, _CollectionContents]) -> None:
@@ -1706,7 +1715,7 @@ def check_collection_loop_counters(
         if not isinstance(member, ProcedureNode):
             continue
         locals_ = _collection_locals(member, activity)
-        collections = {*locals_.new_locals, *locals_.plain_locals}
+        collections = set(locals_.typed_collection_locals)
         for param in member.params:
             if not param.is_array and normalize_type(param.as_type) == "collection":
                 collections.add(param.name.lower())

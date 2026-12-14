@@ -38,6 +38,7 @@ from ..symbols.name_resolution import (
     source_identifier_names,
 )
 from ..symbols.symbol_model import (
+    ModuleSymbolKind,
     ModuleSymbols,
     VbaProcedureSignature,
     VbaSymbol,
@@ -201,7 +202,13 @@ def callable_type_signatures_for(
     if cached is not None:
         return cached  # type: ignore[no-any-return]
     # Copy: build_module_type_signatures' result is memoized and must stay pure.
-    out = dict(build_module_type_signatures(symbols))
+    own = build_module_type_signatures(symbols)
+    out = dict(own)
+    if symbols.module_kind is ModuleSymbolKind.STANDARD:
+        mod_key = symbols.module_name.lower()
+        for lower, sig in own.items():
+            qualified = f"{mod_key}.{lower}"
+            out.setdefault(qualified, sig)
     for lower, sig in unique_project_type_signatures(project_procedures).items():
         out.setdefault(lower, sig)
     return _CALLABLE_TYPE_SIGNATURES_CACHE.put(out, symbols, project_procedures)  # type: ignore[no-any-return]
@@ -317,13 +324,23 @@ def callable_signature_for(
     if runtime_callable_source_shadowed(name, source_names):
         return None
     # The runtime table leaves out the type names; called, `String(n, c)` is
-    # String$'s Variant twin and takes its arguments (XLIDE issue #332).
+    # String$'s Variant twin and takes its arguments (XLIDE issue #332), returning
+    # Null rather than raising 94 when Character is Null.
+    is_variant_string = name.lower() == "string"
     runtime = resolve_runtime_function(name)
-    if runtime is None and name.lower() == "string":
+    if runtime is None and is_variant_string:
         runtime = resolve_runtime_function("String$")
     if runtime is None:
         return None
-    return runtime_type_signature(runtime)
+    sig = runtime_type_signature(runtime)
+    if is_variant_string:
+        return replace(
+            sig,
+            name="String",
+            return_type="Variant",
+            params=[replace(p, null_raises=False) for p in sig.params],
+        )
+    return sig
 
 
 # -- runtime-function signatures -------------------------------------------
@@ -504,7 +521,11 @@ def expression_calls(
             and not (i >= 3 and toks[i - 3].raw_text == ".")
             and lookup_key not in module_signatures
             and not module_qualifier_shadowed(qualifier, source_names)
-            and resolve_runtime_function(name) is not None
+            and (
+                resolve_runtime_function(name) is not None
+                or name.lower() == "string"
+                or (name.endswith("$") and resolve_runtime_function(name[:-1]) is not None)
+            )
         )
         if qualifier and not vba_library and (
             lookup_key is None
@@ -523,6 +544,11 @@ def expression_calls(
             continue
         close = match_paren_from(toks, call_name.paren_index)
         if close < 0:
+            continue
+        # `Two (1), 2` / `M2.Two (1), 2`: parenthesized first argument of a call
+        # statement, not a single-argument expression call; extract_call /
+        # extract_qualified_call handles the full argument list.
+        if arguments_parenthesized and close + 1 < len(toks) and toks[close + 1].raw_text == ",":
             continue
         inner = list(toks[call_name.paren_index + 1 : close])
         split = empty_arg_split() if not inner else split_arg_slots(inner, span.start)

@@ -520,8 +520,15 @@ def _check_span(
     source_names: SourceNameScope,
     push: PushFn,
 ) -> None:
-    toks = statement_tokens(source, span)
-    target = bare_assignment_target(source, span)
+    is_single_line_if = isinstance(stmt, StatementNode) and bool(stmt.single_line_if_branches)
+    raw_toks = statement_tokens(source, span)
+    then_index = (
+        next((k for k, tok in enumerate(raw_toks) if token_text(tok) == "then"), -1)
+        if is_single_line_if and span is stmt.span
+        else -1
+    )
+    toks = raw_toks[: then_index + 1] if then_index >= 0 else raw_toks
+    target = None if then_index >= 0 else bare_assignment_target(source, span)
     target_index = (
         next((i for i, tok in enumerate(toks) if tok.raw_text == "="), -1) - 1 if target is not None else -1
     )

@@ -231,11 +231,11 @@ def _shadowed_by_own_module(
     ]
 
 
-def _is_enum_member_exported(enum_symbol: VbaSymbol, module_kind: ModuleSymbolKind | None) -> bool:
-    # A Public Enum in an object module is project-visible too (XLIDE issue #110).
-    return (
-        module_kind is ModuleSymbolKind.STANDARD and _is_type_exported(enum_symbol)
-    ) or enum_symbol.visibility is SymbolVisibility.PUBLIC
+def _is_enum_member_exported(
+    enum_symbol: VbaSymbol, _module_kind: ModuleSymbolKind | None = None
+) -> bool:
+    # An unmodified Enum defaults to Public in every module kind (MS-VBAL 5.2.3.4).
+    return _is_type_exported(enum_symbol)
 
 
 def _module_raw_integer_constant_expressions(mod: ModuleSymbols) -> dict[str, str | None]:
@@ -265,13 +265,18 @@ def _module_raw_integer_constant_expressions(mod: ModuleSymbols) -> dict[str, st
     return out
 
 
-def _is_visible_project_object_member(symbol: VbaSymbol) -> bool:
+def _is_visible_project_object_member(symbol: VbaSymbol, mod: ModuleSymbols) -> bool:
     if is_procedure_kind(symbol.kind):
         return symbol.visibility is not SymbolVisibility.PRIVATE
     if symbol.kind is VbaSymbolKind.EVENT:
         return symbol.visibility is not SymbolVisibility.PRIVATE
     if symbol.kind is VbaSymbolKind.MODULE_VARIABLE:
         return symbol.visibility is SymbolVisibility.PUBLIC or symbol.visibility is SymbolVisibility.GLOBAL
+    if symbol.kind is VbaSymbolKind.ENUM:
+        return _is_type_exported(symbol)
+    if symbol.kind is VbaSymbolKind.ENUM_MEMBER:
+        container = _enum_container_for_member(mod, symbol)
+        return _is_enum_member_exported(container, mod.module_kind) if container is not None else False
     return False
 
 
@@ -828,14 +833,18 @@ class ProjectIndex:
             return fallback if value is None else str(value)
 
         for mod in self._modules.values():
-            if mod.module_name.lower() == current_lower or mod.module_kind is not ModuleSymbolKind.STANDARD:
+            if mod.module_name.lower() == current_lower:
                 continue
 
             def compute(mod: ModuleSymbols = mod) -> list[tuple[str, str | None]]:
                 exported: list[tuple[str, str | None]] = []
                 module_resolved = self._module_integer_constants(mod)
                 for symbol in mod.root.children or []:
-                    if symbol.kind is VbaSymbolKind.CONSTANT and _is_exported(symbol, mod.module_kind):
+                    if (
+                        mod.module_kind is ModuleSymbolKind.STANDARD
+                        and symbol.kind is VbaSymbolKind.CONSTANT
+                        and _is_exported(symbol, mod.module_kind)
+                    ):
                         exported.append((symbol.name, resolved_raw(module_resolved, symbol.name, symbol.default_raw)))
                         continue
                     if symbol.kind is VbaSymbolKind.ENUM and _is_enum_member_exported(symbol, mod.module_kind):
@@ -848,7 +857,8 @@ class ProjectIndex:
 
             for name, raw in self._contribution("integerConstants", mod, False, compute):
                 add(name, raw)
-                add_qualified(mod, name, raw)
+                if mod.module_kind is ModuleSymbolKind.STANDARD:
+                    add_qualified(mod, name, raw)
         return out
 
     def visible_non_type_names(self, module_name: str) -> set[str]:
@@ -1042,7 +1052,7 @@ class ProjectIndex:
                         private_members=[
                             symbol.name
                             for symbol in _project_member_candidate_symbols(mod, False)
-                            if not _is_visible_project_object_member(symbol)
+                            if not _is_visible_project_object_member(symbol, mod)
                             and _project_object_member_kind(symbol) is not None
                         ],
                     )
@@ -1305,7 +1315,7 @@ class ProjectIndex:
         # measured in Excel 16.0). A class's other declarations stay behind the
         # instance.
         if mod.module_kind is not ModuleSymbolKind.STANDARD:
-            return symbol.kind is VbaSymbolKind.ENUM and symbol.visibility is SymbolVisibility.PUBLIC
+            return symbol.kind is VbaSymbolKind.ENUM and _is_type_exported(symbol)
         if symbol.kind is VbaSymbolKind.ENUM or symbol.kind is VbaSymbolKind.TYPE:
             return _is_type_exported(symbol)
         return _is_exported(symbol, mod.module_kind)
@@ -1347,7 +1357,11 @@ class ProjectIndex:
         return hits
 
     def _visible_object_members(self, mod: ModuleSymbols) -> list[VbaProjectClassMember]:
-        return self._visible_project_members(mod, _is_visible_project_object_member)
+        return self._visible_project_members(
+            mod,
+            lambda symbol: _is_visible_project_object_member(symbol, mod),
+            include_enum_members=True,
+        )
 
     def _visible_standard_module_members(self, mod: ModuleSymbols, same_module: bool) -> list[VbaProjectClassMember]:
         return self._visible_project_members(
@@ -1405,6 +1419,11 @@ class ProjectIndex:
             by_name[key] = VbaProjectClassMember(
                 name=symbol.name,
                 kind=kind,
+                symbol_kind=(
+                    symbol.kind.value
+                    if symbol.kind in (VbaSymbolKind.CONSTANT, VbaSymbolKind.ENUM, VbaSymbolKind.ENUM_MEMBER)
+                    else None
+                ),
                 returns=_project_object_member_return_type(symbol, mod),
                 signature=_project_object_member_signature(symbol),
                 writable=_project_object_member_writable(symbol),

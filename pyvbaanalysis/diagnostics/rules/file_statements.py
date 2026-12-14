@@ -224,8 +224,12 @@ def _check_procedure(
             for span in node.single_line_if_branches:
                 tokens = statement_tokens_after_leading_label(source, span)
                 branch = tokens[1:] if tokens and token_text(tokens[0]) == "else" else tokens
-                if len(branch) > 0 and span.start + branch[0].start not in refused_shapes:
-                    _check_statement(span, branch, dict(states), push, resume_next)
+                branch_states: _FileStates = dict(states)
+                # Split colon-separated statements inside a single-line If arm so
+                # `If ok Then Open p For Output As #1: Close #1` runs each statement in order.
+                for sub in split_top_level_token_groups(branch, 0, ":"):
+                    if len(sub) > 0 and span.start + sub[0].start not in refused_shapes:
+                        _check_statement(span, sub, branch_states, push, resume_next)
             # A single-line If runs its statement on one path only.
             for key in _file_number_keys_in(toks):
                 states.pop(key, None)
@@ -537,13 +541,20 @@ def _check_statement(
                     span_of(impossible.first, impossible.last),
                 )
                 return
-        keys = [] if head == "reset" else _file_number_keys_in(toks[1:])
-        if len(keys) == 0:
+        if head == "reset" or len(toks) == 1:
             # `Close` with no number, and `Reset`, close every open file: a later
             # `Print #1` raises 52 in Excel (XLIDE issue #146).
             for open_key, known in list(states.items()):
                 if isinstance(known, _OpenFile):
                     _close_file(states, open_key)
+            return
+        keys = _file_number_keys_in(toks[1:])
+        if len(keys) == 0:
+            # `Close <expr>` (e.g. `Close 1 + 1` or `Close #n + 1`) closes an
+            # unresolvable handle: forget open states rather than marking all closed.
+            for open_key, known in list(states.items()):
+                if isinstance(known, _OpenFile):
+                    states.pop(open_key, None)
             return
         for closed in keys:
             _close_file(states, closed)
@@ -1154,9 +1165,10 @@ def _file_number_keys_in(toks: Sequence[VbaToken]) -> list[str]:
     out: list[str] = []
     for i, tok in enumerate(toks):
         if tok.raw_text == "#" and i + 1 < len(toks):
-            key = _file_number_key(toks[i + 1])
-            if key:
-                out.append(key)
+            if i + 2 >= len(toks) or toks[i + 2].raw_text == ",":
+                key = _file_number_key(toks[i + 1])
+                if key:
+                    out.append(key)
         elif i == 0 or toks[i - 1].raw_text == ",":
             key = _file_number_key(tok)
             if key and (i + 1 >= len(toks) or toks[i + 1].raw_text == ","):

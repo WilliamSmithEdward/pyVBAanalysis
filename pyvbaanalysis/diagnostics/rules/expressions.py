@@ -754,7 +754,8 @@ def check_string_arithmetic_operands(
                 if i == assign_index or i in branch_assigns:
                     continue
                 word = token_text(tok)
-                left = _at(toks, i - 1)
+                raw_left = _at(toks, i - 1)
+                left = None if _raw_at(toks, i - 2) in (".", "!") else raw_left
                 right = _at(toks, i + 1)
                 operator_text = tok.raw_text
 
@@ -775,8 +776,8 @@ def check_string_arithmetic_operands(
                         else None
                     )
                     right_text = nonnumeric_string(right) if _stands_alone(toks, i + 2) else None
-                    if left_text and left is not None:
-                        report(at(left), left_text)
+                    if left_text and raw_left is not None:
+                        report(at(raw_left), left_text)
                     elif right_text and right is not None:
                         report(at(right), right_text)
                     continue
@@ -785,11 +786,11 @@ def check_string_arithmetic_operands(
                 )
                 # A keyword ends an operand unless the statement's words start
                 # one there: `If Not s` (XLIDE issue #268).
-                left_ends_operand = left is not None and (
-                    left.kind is TokenKind.IDENTIFIER
-                    or (left.kind is TokenKind.KEYWORD and token_text(left) not in _OPERAND_STARTING_KEYWORDS)
-                    or left.kind in _OPERAND_END_LITERAL_KINDS
-                    or left.raw_text == ")"
+                left_ends_operand = raw_left is not None and (
+                    raw_left.kind is TokenKind.IDENTIFIER
+                    or (raw_left.kind is TokenKind.KEYWORD and token_text(raw_left) not in _OPERAND_STARTING_KEYWORDS)
+                    or raw_left.kind in _OPERAND_END_LITERAL_KINDS
+                    or raw_left.raw_text == ")"
                 )
                 # An element operand: `v(1)` or `Split("1 b")(1)` (XLIDE issue #260).
                 right_element: ElementOperand | None = (
@@ -829,7 +830,7 @@ def check_string_arithmetic_operands(
                     continue
                 if not is_binary:
                     continue
-                if not left_ends_operand or left is None:
+                if not left_ends_operand or raw_left is None:
                     # Unary `-"abc"` (a leading `+` too).
                     if tok.raw_text in ("-", "+"):
                         operand = right_operand()
@@ -838,7 +839,7 @@ def check_string_arithmetic_operands(
                     continue
                 left_element: ElementOperand | None = (
                     element_operand_ending_at(toks, i - 1, shapes_here(), option_base)
-                    if left.raw_text == ")"
+                    if raw_left.raw_text == ")"
                     else None
                 )
                 always_coerces = tok.raw_text in _ALWAYS_COERCING or word == "mod"
@@ -846,7 +847,7 @@ def check_string_arithmetic_operands(
                 if left_what is None:
                     left_what = element_string(span_start, toks, left_element)
                 left_string = (
-                    (element_span(span_start, toks, left_element) if left_element is not None else at(left), left_what)
+                    (element_span(span_start, toks, left_element) if left_element is not None else at(raw_left), left_what)
                     if left_what
                     else None
                 )
@@ -880,7 +881,7 @@ def check_string_arithmetic_operands(
                         unreadable = from_left if from_left is not None else unreadable_as(right, left)
                         if unreadable is not None:
                             what, as_ = unreadable
-                            target = right if from_left is not None and right is not None else left
+                            target = right if from_left is not None and right is not None else raw_left
                             push(
                                 "stringArithmeticCoercion",
                                 f"Operator '{tok.raw_text}' compares {what} with {as_}, which cannot read it. "
@@ -906,7 +907,7 @@ def check_string_arithmetic_operands(
                     unreadable = from_left if from_left is not None else unreadable_as(right, left)
                     if unreadable is not None:
                         what, as_ = unreadable
-                        target = right if from_left is not None and right is not None else left
+                        target = right if from_left is not None and right is not None else raw_left
                         push(
                             "stringArithmeticCoercion",
                             f"Operator '+' adds {what} to {as_}, which cannot read it. This will raise "
@@ -1346,7 +1347,7 @@ def _division_by_zero_divisors(
         operator = _division_by_zero_operator_label(tok)
         if operator is None:
             continue
-        divisor = _zero_divisor_token(source, span, toks, i + 1, constants)
+        divisor = _zero_divisor_token(source, span, toks, i + 1, constants, operator)
         if divisor is None:
             divisor = _fractional_divisor_rounding_to_zero(toks, i + 1, operator, fraction_of, constants)
         if divisor is None:
@@ -1453,7 +1454,7 @@ def _fractional_divisor_rounding_to_zero(
     if (
         literal is None
         or literal.kind is not TokenKind.FLOAT_LITERAL
-        or not _is_divisor_atom_boundary(toks[index + 1] if index + 1 < len(toks) else None)
+        or not _is_divisor_atom_boundary(toks[index + 1] if index + 1 < len(toks) else None, operator)
     ):
         return None
     parsed = _js_number_or_none(_D_EXPONENT.sub("E", _FLOAT_TYPE_SUFFIX_RE.sub("", literal.raw_text)))
@@ -1476,19 +1477,20 @@ def _zero_divisor_token(
     toks: list[VbaToken],
     start: int,
     constants: IntegerConstantLookup,
+    operator: str,
 ) -> list[VbaToken] | None:
     if start >= len(toks):
         return None
     first = toks[start]
     if first.raw_text == "(":
         close = match_paren_from(toks, start)
-        if close < 0:
+        if close < 0 or not _is_divisor_atom_boundary(_at(toks, close + 1), operator):
             return None
         return _zero_divisor_expression(source, span, toks, start + 1, close, constants)
     if first.kind is TokenKind.OPERATOR and first.raw_text in ("+", "-"):
-        signed = _zero_divisor_atom_token_group(toks, start + 1, constants)
+        signed = _zero_divisor_atom_token_group(toks, start + 1, constants, operator)
         return [first, *signed] if signed else None
-    return _zero_divisor_atom_token_group(toks, start, constants)
+    return _zero_divisor_atom_token_group(toks, start, constants, operator)
 
 
 def _zero_divisor_expression(
@@ -1534,7 +1536,7 @@ def _zero_divisor_expression(
 
 
 def _zero_divisor_atom_token_group(
-    toks: list[VbaToken], start: int, constants: IntegerConstantLookup
+    toks: list[VbaToken], start: int, constants: IntegerConstantLookup, operator: str
 ) -> list[VbaToken] | None:
     if start >= len(toks):
         return None
@@ -1543,7 +1545,7 @@ def _zero_divisor_atom_token_group(
     # Qualified conversions must precede the member-access branch, which
     # rejects a following parenthesis (XLIDE issue #898).
     close = _zero_conversion_call_end(toks, start, constants)
-    if close is not None and _is_divisor_atom_boundary(_at(toks, close + 1)):
+    if close is not None and _is_divisor_atom_boundary(_at(toks, close + 1), operator):
         return toks[start : close + 1]
     member = toks[start + 2] if start + 2 < len(toks) else None
     member_name = token_name(member) if member is not None else None
@@ -1557,7 +1559,7 @@ def _zero_divisor_atom_token_group(
         # Only treat `first.member` as the complete divisor when nothing extends
         # the member-access chain past it; otherwise `a.Zero.Foo` / `a.Zero(i)`
         # would mis-match on the inner `a.Zero == 0` lookup.
-        if not _is_divisor_atom_boundary(toks[start + 3] if start + 3 < len(toks) else None):
+        if not _is_divisor_atom_boundary(toks[start + 3] if start + 3 < len(toks) else None, operator):
             return None
         return (
             [first, toks[start + 1], member]
@@ -1567,7 +1569,7 @@ def _zero_divisor_atom_token_group(
     # A bare atom only stands alone when it is not itself a member-access head or
     # a call target (a following '.' or '(' means more of the expression follows).
     if _is_zero_divisor_atom(first, constants) and _is_divisor_atom_boundary(
-        toks[start + 1] if start + 1 < len(toks) else None
+        toks[start + 1] if start + 1 < len(toks) else None, operator
     ):
         return [first]
     # `F()`, a Function of the module that returns 0 (XLIDE issue #448).
@@ -1575,7 +1577,7 @@ def _zero_divisor_atom_token_group(
         first_name
         and _raw_at(toks, start + 1) == "("
         and _raw_at(toks, start + 2) == ")"
-        and _is_divisor_atom_boundary(_at(toks, start + 3))
+        and _is_divisor_atom_boundary(_at(toks, start + 3), operator)
         and _raw_at(toks, start - 1) != "."
         and constants.get(f"{first_name}()") == 0
     ):
@@ -1588,7 +1590,7 @@ def _zero_divisor_atom_token_group(
         call = toks[start : end + 1] if end > start else []
         if (
             len(call) > 0
-            and _is_divisor_atom_boundary(_at(toks, end + 1))
+            and _is_divisor_atom_boundary(_at(toks, end + 1), operator)
             and evaluate_integer_constant_expression(" ".join(tok.raw_text for tok in call), constants) == 0
         ):
             return call
@@ -1632,13 +1634,19 @@ def _zero_conversion_call_end(
     return close if whole and math.isfinite(value) and value <= 0.5 else None
 
 
-def _is_divisor_atom_boundary(tok: VbaToken | None) -> bool:
+def _is_divisor_atom_boundary(tok: VbaToken | None, operator: str | None = None) -> bool:
     """True when tok terminates a divisor atom: end-of-tokens, or anything that is
-    NOT a member-access dot or call-opening paren (either of those means the atom
-    continues, so the group is not the whole divisor)."""
+    NOT a member-access dot/bang, call-opening paren, or higher-precedence operator."""
     if tok is None:
         return True
-    return tok.raw_text != "." and tok.raw_text != "("
+    raw = tok.raw_text
+    if raw in (".", "!", "(", "^"):
+        return False
+    if operator == "\\" and raw in ("*", "/"):
+        return False
+    if operator == "Mod" and raw in ("*", "/", "\\"):
+        return False
+    return True
 
 
 def _is_zero_divisor_atom(tok: VbaToken | None, constants: IntegerConstantLookup) -> bool:
@@ -2015,7 +2023,7 @@ def _is_expression_callable_at(
     if index > 1 and toks[index - 1].raw_text == ".":
         qualifier = token_name(toks[index - 2])
         return qualifier is not None and qualified_procedure_key(qualifier, name) in qualified
-    if index > 0 and toks[index - 1].raw_text == ".":
+    if index > 0 and toks[index - 1].raw_text in (".", "!"):
         return False
     if bare_callable_source_shadowed(name, source_names):
         return False
@@ -2027,7 +2035,7 @@ def _is_expression_callable_at(
     return runtime is not None and runtime.kind == "function"
 
 
-_INFIX_KEYWORDS = frozenset({"and", "or", "xor", "eqv", "imp", "is", "mod"})
+_INFIX_KEYWORDS = frozenset({"and", "or", "xor", "eqv", "imp", "is", "like", "mod"})
 _NON_ASSIGNMENT_LEADERS = frozenset(
     {"if", "elseif", "for", "do", "loop", "while", "select", "case"}
 )
@@ -2229,6 +2237,58 @@ def check_invalid_expression_syntax(
     def factory(member: ProcedureNode) -> Callable[[LeafStatementNode], None] | None:
         env = type_environment_for(symbols, member)
         proc_sym = procedure_symbol_for(symbols, member)
+        def resolve_scalar_type(name: str) -> SourceDeclaredType:
+            return declared_type_for_source_binding(
+                symbols, proc_sym, project_visible_symbols, name, BareIdentifierContext.MEMBER_RECEIVER
+            )
+
+        def check_header(header_span: Span) -> None:
+            header_toks = statement_tokens(source, header_span)
+            incomplete_member = incomplete_member_access(
+                source, header_span, scalar_types=env, resolve_scalar_type=resolve_scalar_type
+            )
+            if incomplete_member is not None:
+                push(
+                    "invalidExpressionSyntax",
+                    "Incomplete member access: type a member name after '.'.",
+                    incomplete_member,
+                )
+                return
+            new_arguments = _new_with_argument_list(header_toks, header_span.start)
+            if new_arguments is not None:
+                push(
+                    "invalidExpressionSyntax",
+                    "New takes a class name and no argument list; remove the parentheses. This is a VBE "
+                    "compile error: Syntax error.",
+                    new_arguments,
+                )
+                return
+            type_of = _malformed_type_of(header_toks, header_span.start)
+            if type_of is not None:
+                push("invalidExpressionSyntax", f"{type_of[1]} This is a VBE compile error: Syntax error.", type_of[0])
+                return
+            unsupported_question = _unsupported_question_mark_operator(source, header_span)
+            if unsupported_question is not None:
+                push(
+                    "invalidExpressionSyntax",
+                    "VBA does not support the '?' conditional operator in code modules; use "
+                    "If...Then...Else, or IIf(...) only when both branches are safe to evaluate.",
+                    unsupported_question,
+                )
+                return
+            if check_operands(header_span):
+                return
+            hit = _invalid_operator_sequence(source, header_span)
+            if hit is not None:
+                text, hit_span, hit_message = hit
+                push(
+                    "invalidExpressionSyntax",
+                    hit_message
+                    if hit_message is not None
+                    else f"Invalid operator sequence '{text}'; this will fail to compile as a syntax error.",
+                    hit_span,
+                )
+
         # A block's own line holds expressions too, and the statement walk does
         # not reach it: `If n > Then`, `For i = 1 + To 3`, `Loop Until n >` (XLIDE
         # issue #1732). An ElseIf or Case line is a statement of the walk.
@@ -2243,17 +2303,12 @@ def check_invalid_expression_syntax(
             if is_leaf_statement(node) or body is None or is_inactive_node(activity, node):
                 continue
             if isinstance(node, IfBlockNode) and node.branches:
-                check_operands(node.branches[0].header_span)
+                check_header(node.branches[0].header_span)
             before, after = block_header_statements(source, node)
             for line in (before, after):
                 if line is not None:
-                    check_operands(line.span)
+                    check_header(line.span)
             stack.append(iter(body))
-
-        def resolve_scalar_type(name: str) -> SourceDeclaredType:
-            return declared_type_for_source_binding(
-                symbols, proc_sym, project_visible_symbols, name, BareIdentifierContext.MEMBER_RECEIVER
-            )
 
         def visitor(stmt: LeafStatementNode) -> None:
             # `L1^:` is the label L1 with a type character, not a `^`, after a

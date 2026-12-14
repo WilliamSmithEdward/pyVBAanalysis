@@ -128,6 +128,9 @@ def _check_declare_line(source: str, declare: DeclareNode, push: PushFn) -> None
 
     open_ = -1
     for i, tok in enumerate(toks):
+        if tok.raw_text == "(":
+            open_ = i
+            break
         word = token_text(tok)
         following = _at(toks, i + 1)
         if (
@@ -141,8 +144,6 @@ def _check_declare_line(source: str, declare: DeclareNode, push: PushFn) -> None
                 "Expected: string constant",
             )
             return
-        if tok.raw_text == "(" and open_ < 0:
-            open_ = i
     close = -1 if open_ < 0 else match_paren_from(toks, open_)
     as_ = None if close < 0 else _at(toks, close + 1)
     if as_ is None or token_text(as_) != "as":
@@ -262,7 +263,12 @@ def check_unusable_declare_calls(
                 name = token_name(tok)
                 lower = name.lower() if name is not None else None
                 why = failing.get(lower) if lower and lower not in hidden else None
-                if not why or _raw_at(toks, i - 1) == "." or _raw_at(toks, i - 1) == "!":
+                if (
+                    not why
+                    or _raw_at(toks, i - 1) == "."
+                    or _raw_at(toks, i - 1) == "!"
+                    or _raw_at(toks, i + 1) == ":="
+                ):
                     continue
                 push(
                     "unusableDeclare",

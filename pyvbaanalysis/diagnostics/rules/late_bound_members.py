@@ -271,7 +271,7 @@ def _argument_refusal(
         if close < 0:
             return None
         args = [] if close == open_index + 1 else split_top_level_token_groups(toks, open_index + 1, ",", close)
-    elif at == 0 and len(toks) > open_index and toks[open_index].raw_text not in ("=", "."):
+    elif at == 0 and len(toks) > open_index and toks[open_index].raw_text not in ("=", ".", "!"):
         significant = [tok for tok in toks if tok.kind is not TokenKind.COMMENT]
         args = split_top_level_token_groups(significant, open_index, ",", len(significant))
     elif at == 0 and len(toks) == open_index:
@@ -421,7 +421,7 @@ def _check_prog_id_objects(
             continue
         name = token_name(toks[i])
         known = held.get(name.lower() if name else "")
-        if known is None or _raw(toks, i - 1) == "." or toks[i + 1].raw_text != ".":
+        if known is None or _raw(toks, i - 1) in (".", "!") or toks[i + 1].raw_text != ".":
             i += 1
             continue
         member = token_text(toks[i + 2])
@@ -849,13 +849,20 @@ def _known_class_named(name: str | None, member_ctx: MemberCompletionContext) ->
     for m in members:
         # A Property Get's parameters too: `o.Idx` with Idx(ByVal i As Long) raises
         # 449 (XLIDE issue #685).
+        # Skip 0-arg Functions / Property Gets that can return an indexable object, Variant, or array
+        # so `o.Items(1)` on `Property Get Items() As Collection` is not misread as passing an arg.
         listed = (
             _signature_params(m.signature)
             if (m.kind == "method" or (m.kind == "property" and not m.let_accessor and not m.set_accessor))
             and m.signature
             else None
         )
-        if listed is not None:
+        returns_scalar_only = m.sub is True or (
+            m.returns is not None
+            and re.search(r"\(\s*\)\s*\Z", m.returns) is None
+            and is_known_scalar_type(normalize_type(m.returns) or "")
+        )
+        if listed is not None and (len(listed) > 0 or returns_scalar_only):
             params[m.name.lower()] = listed
     return _KnownClass(
         params=params,
@@ -959,7 +966,7 @@ def _check_statement(
                     Span(base + toks[i + 2].start, base + toks[i + 2].end),
                 )
             continue
-        if toks[i + 1].raw_text != "." or _raw(toks, i - 1) == ".":
+        if toks[i + 1].raw_text != "." or _raw(toks, i - 1) in (".", "!"):
             continue
         receiver = token_name(toks[i])
         member_name = token_name(toks[i + 2])
@@ -982,7 +989,9 @@ def _check_statement(
             # A Sub assigned, `o.M = 5`, raises 450, and one read with arguments,
             # `x = o.M(1)`, 451 (XLIDE issue #414, measured in Excel 16.0).
             statement_head = token_text(toks[0])
-            target = _raw(toks, i + 3) == "=" and (
+            close_idx = match_paren_from(toks, i + 3) if _raw(toks, i + 3) == "(" else -1
+            after_member = close_idx + 1 if close_idx >= 0 else i + 3
+            target = _raw(toks, after_member) == "=" and (
                 i == 0 or (i == 1 and statement_head in ("set", "let"))
             )
             if known.subs is not None and lower in known.subs:
@@ -1059,9 +1068,9 @@ def _check_statement(
                     at,
                 )
                 continue
-            # `o.RO = 5` as the statement, a Let into a Get-only property.
-            assigned = i == 0 and _raw(toks, i + 3) == "="
-            if assigned and known.read_only is not None and lower in known.read_only:
+            # `o.RO = 5`, `Let o.Val = 5`, `o.Cell(1) = 5`: a Let into a property.
+            assigned = target and statement_head != "set"
+            if assigned and close_idx < 0 and known.read_only is not None and lower in known.read_only:
                 push(
                     "runtimeMemberNotFound",
                     f"'{receiver}' holds a {known.display} here, whose '{member_name}' has a "
@@ -1140,7 +1149,7 @@ def _check_open_type_members(
         # A plain name before the dot: `c.Nope`, `a.Nope`, `ActiveSheet.Nope`.
         receiver = (
             token_name(toks[i - 1])
-            if toks[i - 1].raw_text != ")" and _raw(toks, i - 2) != "."
+            if toks[i - 1].raw_text != ")" and _raw(toks, i - 2) not in (".", "!")
             else None
         )
         declared = normalize_type(env.get(receiver.lower())) if receiver else None

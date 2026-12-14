@@ -26,7 +26,7 @@ prove it:
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Literal
@@ -34,6 +34,11 @@ from typing import Literal
 from ...completion.event_handlers import event_handler_procedure_for_name
 from ...conditional import ConditionalActivityTracker
 from ...docs.doc_comment import attached_comments_start, whole_line_span
+from ...flow.procedure_labels import (
+    VbaProcedureLabel,
+    collect_procedure_label_declarations,
+    collect_procedure_label_references,
+)
 from ...js_compat import JS_WHITESPACE
 from ...lexer.token_helpers import first_token_at_or_after, identifier_words
 from ...lexer.token_kinds import TokenKind, VbaToken
@@ -329,6 +334,15 @@ def _remove_declaration_data(source: str, decl: _TrackedDeclaration) -> VbaRemov
 
 _AUTO_MACRO = re.compile(r"^auto_(open|close|activate|deactivate|exec|new|add|remove)$", re.IGNORECASE)
 _ATTRIBUTE_LINE = re.compile(r"^\s*Attribute\b", re.IGNORECASE)
+_HOST_CALLED_ANNOTATION = re.compile(
+    r"^\s*'[ \t]*@(?:entrypoint|excelhotkey|defaultmember|enumerator|testmethod|ignoretest"
+    r"|moduleinitialize|modulecleanup|testinitialize|testcleanup"
+    r"|xlide-test(?:-(?:skip|xfail))?)(?=$|\s|\()",
+    re.IGNORECASE,
+)
+_BLANK_OR_COMMENT = re.compile(r"^\s*(?:'|Rem\b|$)", re.IGNORECASE)
+_LABEL_COLON_RE = re.compile(r"^[ \t]*:")
+_LABEL_TYPE_SUFFIX_CHARS = "$%&!#@^"
 
 
 def check_unused_private_procedures(
@@ -356,6 +370,7 @@ def check_unused_private_procedures(
         and member.name_span is not None
         and not _has_member_attribute(source, member, procedure_symbol_at)
         and not _is_host_called(member.name, module_kind)
+        and not _has_entry_point_annotation(source, member.span.start)
     ]
     if not candidates:
         return
@@ -419,6 +434,28 @@ def _is_host_called(name: str, module_kind: ModuleSymbolKind) -> bool:
     if module_kind is ModuleSymbolKind.STANDARD:
         return _AUTO_MACRO.match(name) is not None
     return "_" in name
+
+
+def _line_start_at(source: str, offset: int) -> int:
+    prev_nl = source.rfind("\n", 0, offset)
+    return 0 if prev_nl < 0 else prev_nl + 1
+
+
+def _has_entry_point_annotation(source: str, proc_start: int) -> bool:
+    """Whether a Rubberduck host-entry annotation (`'@EntryPoint`, `'@ExcelHotkey`,
+    `'@DefaultMember`, or `'@Enumerator`) sits in the comment and blank lines
+    directly above the procedure header."""
+    line_start = _line_start_at(source, proc_start)
+    while line_start > 0:
+        prev_end = line_start - 1
+        prev_start = _line_start_at(source, prev_end)
+        line = source[prev_start:prev_end].removesuffix("\r")
+        if _HOST_CALLED_ANNOTATION.match(line) is not None:
+            return True
+        if _BLANK_OR_COMMENT.match(line) is None:
+            return False
+        line_start = prev_start
+    return False
 
 
 # ------------------------------------------------------- unreachable code
@@ -542,13 +579,19 @@ def check_unreachable_code(
             walk_body(member.body)
 
 
-def _is_label_line(source: str, node: BodyNode, toks: Sequence[VbaToken]) -> bool:
-    return (
-        isinstance(node, StatementNode)
-        and len(toks) == 1
+def _is_named_label_landing(source: str, node: BodyNode, toks: Sequence[VbaToken]) -> bool:
+    if not isinstance(node, StatementNode):
+        return False
+    label_tokens = (
+        len(toks) == 1 and toks[0].kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
+    ) or (
+        len(toks) == 2
         and toks[0].kind in (TokenKind.IDENTIFIER, TokenKind.KEYWORD)
-        and source[node.span.end : node.span.end + 1] == ":"
+        and len(toks[1].raw_text) == 1
+        and toks[1].raw_text in _LABEL_TYPE_SUFFIX_CHARS
+        and toks[1].start == toks[0].end
     )
+    return label_tokens and _LABEL_COLON_RE.match(source[node.span.end : node.span.end + 40]) is not None
 
 
 def _is_landing_point(source: str, node: BodyNode, toks: Sequence[VbaToken]) -> bool:
@@ -557,7 +600,7 @@ def _is_landing_point(source: str, node: BodyNode, toks: Sequence[VbaToken]) -> 
         return False
     if toks[0].kind is TokenKind.INTEGER_LITERAL:
         return True
-    if _is_label_line(source, node, toks):
+    if _is_named_label_landing(source, node, toks):
         return True
     return token_text(toks[0]) in ("case", "else", "elseif")
 
@@ -628,10 +671,82 @@ def _block_has_landing_point(source: str, node: BodyNode) -> bool:
                 toks = statement_tokens(source, child_node.span)
                 if toks and toks[0].kind is TokenKind.INTEGER_LITERAL:
                     return True
-                if _is_label_line(source, child_node, toks):
+                if _is_named_label_landing(source, child_node, toks):
                     return True
             elif isinstance(child_node, ConditionalDirectiveNode):
                 return True
             else:
                 pending.extend(_block_bodies(child_node))
     return False
+
+
+# ----------------------------------------------------------- unused labels
+
+
+def check_unused_labels(
+    source: str,
+    mod: ModuleNode,
+    activity: ConditionalActivityTracker | None,
+    push: PushFn,
+    procedure_filter: Callable[[ProcedureNode], bool] | None = None,
+) -> None:
+    """Named procedure-local line labels that no branch or error-handling statement
+    in the same procedure targets. Numeric line numbers are skipped because they
+    may exist for `Erl` reporting or implicit `If ... Then/Else <line>` jumps."""
+    for member in active_module_members(mod, activity):
+        if not isinstance(member, ProcedureNode):
+            continue
+        if procedure_filter is not None and not procedure_filter(member):
+            continue
+        declarations = [
+            label
+            for label in collect_procedure_label_declarations(source, member, activity)
+            if label.kind == "name"
+        ]
+        if not declarations:
+            continue
+        # Collect references across all #If arms so a target used in another
+        # build (e.g. `#If Mac Then`) is not falsely flagged, while references
+        # in a mutually exclusive arm of the same `#If` chain do not count.
+        ref_spans_by_key: dict[str, list[Span]] = {}
+        for ref in collect_procedure_label_references(source, member, None):
+            if ref.kind != "name":
+                continue
+            ref_spans_by_key.setdefault(ref.key, []).append(ref.span)
+        seen: dict[str, list[Span]] = {}
+        for label in declarations:
+            refs = ref_spans_by_key.get(label.key)
+            if refs and any(
+                activity is None or not activity.mutually_exclusive(label.span, ref_span)
+                for ref_span in refs
+            ):
+                continue
+            earlier = seen.get(label.key)
+            if earlier is not None:
+                duplicate = any(
+                    activity is None or not activity.mutually_exclusive(prior, label.span)
+                    for prior in earlier
+                )
+                earlier.append(label.span)
+                if duplicate:
+                    continue
+            else:
+                seen[label.key] = [label.span]
+            span = _label_span_with_colon(source, label)
+            push(
+                "unusedLabel",
+                f"Label '{label.text}' is declared but never used.",
+                span,
+            )
+
+
+def _label_span_with_colon(source: str, label: VbaProcedureLabel) -> Span:
+    """Widen a named label's span to include its optional type suffix and colon (`Done:`, `L1$:`)."""
+    i = label.span.end
+    if i < len(source) and source[i] in _LABEL_TYPE_SUFFIX_CHARS:
+        i += 1
+    while i < len(source) and source[i] in (" ", "\t"):
+        i += 1
+    if i < len(source) and source[i] == ":":
+        return Span(label.span.start, i + 1)
+    return label.span

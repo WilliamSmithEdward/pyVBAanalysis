@@ -37,6 +37,7 @@ from ..walker import (
     first_executable_token_index,
     for_each_statement_with_headers,
     match_paren_from,
+    statement_and_branch_spans,
     token_name,
     token_text,
 )
@@ -93,7 +94,8 @@ def check_parentheses(
             return type_name if type_name and object_value_needs_index(type_name, member_ctx) else None
 
         def each_statement(stmt: LeafStatementNode, needs_index: _NeedsIndex = needs_index) -> None:
-            _check_statement(source, stmt.span, needs_index, push)
+            for span in statement_and_branch_spans(stmt):
+                _check_statement(source, span, needs_index, push)
 
         for_each_statement_with_headers(source, member.body, each_statement, activity)
 
@@ -159,8 +161,14 @@ def _check_statement(source: str, span: Span, needs_index: _NeedsIndex, push: Pu
             name = token_text(toks[i - 1])
             if name in ("ubound", "lbound") and _raw(toks, i + 1) == "(":
                 syntax(f"{toks[i - 1].raw_text} takes an array by its name, not in parentheses", at(toks[i + 1]))
-            # `Mid((s), 1, 1) = "x"`: the Mid statement writes into a variable.
-            if i == 1 and head in _MID_STATEMENTS and _raw(toks, i + 1) == "(":
+            # `Mid((s), 1, 1) = "x"` / `Mid$((s), 1, 1) = "x"`: the Mid statement writes into a variable.
+            mid_open = (i == 1 and head in _MID_STATEMENTS) or (
+                i == 2
+                and head in ("mid", "midb")
+                and _raw(toks, 1) == "$"
+                and toks[1].start == toks[0].end
+            )
+            if mid_open and _raw(toks, i + 1) == "(":
                 syntax("The Mid statement writes into a variable, not a value in parentheses", at(toks[i + 1]))
             continue
         if close == i + 1:

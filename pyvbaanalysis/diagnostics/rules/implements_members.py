@@ -297,6 +297,14 @@ def _passing_mismatch(required: VbaProjectClassMember, implementation: VbaSymbol
         return None
     if declared.get("function") is not None and implementation.kind is VbaSymbolKind.SUB:
         return "the interface member is a Function, and a Sub returns nothing"
+    if declared.get("sub") is not None and implementation.kind is VbaSymbolKind.FUNCTION:
+        return "the interface member is a Sub, not a Function"
+    if declared.get("propertyGet") is not None and implementation.kind in (
+        VbaSymbolKind.FUNCTION,
+        VbaSymbolKind.SUB,
+    ):
+        kind_label = "Function" if implementation.kind is VbaSymbolKind.FUNCTION else "Sub"
+        return f"the interface member is a Property Get, not a {kind_label}"
     expected = declared.get(implementation.kind.value)
     if expected is None:
         return None

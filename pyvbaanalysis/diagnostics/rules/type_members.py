@@ -33,6 +33,7 @@ from ...parser.nodes import (
     ModuleNode,
     ProcedureNode,
     Span,
+    StatementNode,
     iter_body_nodes,
 )
 from ...symbols.symbol_model import ModuleSymbols, VbaSymbolKind
@@ -103,27 +104,37 @@ def check_type_members(
             member: ProcedureNode = member,
             states_at: MemberStatesAt = states_at,
         ) -> None:
-            toks = statement_tokens_after_leading_label(source, stmt.span)
-            head = token_text(_at(toks, 0))
-            if head in ("redim", "erase"):
-                _check_resizes(stmt.span, toks, head, symbols, member, types, subject, is_object_type, push)
-                if head == "erase":
-                    _check_erase_of_empty(stmt, toks, symbols, member, types, subject, states_at, push)
-                return
-            _check_with_object(stmt, toks, subject, states_at, push)
-            for i in range(len(toks)):
-                root = type_root_at(toks, i, symbols, member, types, subject)
-                if root is None:
-                    continue
-                steps = field_chain(toks, root, types)
-                hit = (
-                    _scalar_qualifier(stmt.span, toks, i, steps)
-                    or _nothing_access(stmt, toks, i, steps, states_at, is_object_type)
-                    or _field_use_misuse(stmt.span, toks, i, steps, types, is_object_type, symbols, member)
-                    or _held_value_misuse(stmt, toks, i, steps, states_at)
-                )
-                if hit is not None:
-                    push(hit[0], hit[1], hit[2])
+            def check_slice(span: Span, toks: Sequence[VbaToken]) -> None:
+                head = token_text(_at(toks, 0))
+                if head in ("redim", "erase"):
+                    _check_resizes(span, toks, head, symbols, member, types, subject, is_object_type, push)
+                    if head == "erase":
+                        _check_erase_of_empty(stmt, toks, symbols, member, types, subject, states_at, push)
+                    return
+                _check_with_object(stmt, toks, subject, states_at, push)
+                for i in range(len(toks)):
+                    root = type_root_at(toks, i, symbols, member, types, subject)
+                    if root is None:
+                        continue
+                    steps = field_chain(toks, root, types)
+                    hit = (
+                        _scalar_qualifier(span, toks, i, steps)
+                        or _nothing_access(stmt, span, toks, i, steps, states_at, is_object_type)
+                        or _field_use_misuse(span, toks, i, steps, types, is_object_type, symbols, member)
+                        or _held_value_misuse(stmt, toks, i, steps, states_at)
+                    )
+                    if hit is not None:
+                        push(hit[0], hit[1], hit[2])
+
+            branches = stmt.single_line_if_branches if isinstance(stmt, StatementNode) else None
+            if branches:
+                all_toks = statement_tokens_after_leading_label(source, stmt.span)
+                then_index = next((k for k, tok in enumerate(all_toks) if token_text(tok) == "then"), -1)
+                check_slice(stmt.span, all_toks[: then_index + 1] if then_index >= 0 else all_toks)
+                for branch in branches:
+                    check_slice(branch, statement_tokens_after_leading_label(source, branch))
+            else:
+                check_slice(stmt.span, statement_tokens_after_leading_label(source, stmt.span))
 
         walk_with_subjects(source, member.body, activity, symbols, member, types, None, visit)
 
@@ -643,6 +654,7 @@ def _scalar_qualifier(span: Span, toks: Sequence[VbaToken], start: int, steps: S
 
 def _nothing_access(
     stmt: LeafStatementNode,
+    span: Span,
     toks: Sequence[VbaToken],
     start: int,
     steps: Sequence[FieldStep],
@@ -659,11 +671,11 @@ def _nothing_access(
             or nxt not in (".", "!", "(")
         ):
             continue
-        if states_at(stmt, stmt.span.start + toks[start].start).get(step.path) == "nothing":
+        if states_at(stmt, span.start + toks[start].start).get(step.path) == "nothing":
             return (
                 "objectVariableNotSet",
                 f"'{step.display}' is an object member that nothing has Set here, so it is Nothing. {_NOT_SET}",
-                Span(stmt.span.start + toks[start].start, stmt.span.start + toks[step.at].end),
+                Span(span.start + toks[start].start, span.start + toks[step.at].end),
             )
         return None
     return None

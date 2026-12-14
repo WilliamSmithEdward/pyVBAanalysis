@@ -22,10 +22,12 @@ from ..lexer.token_helpers import match_paren_from, split_top_level_token_groups
 from ..lexer.token_kinds import TokenKind, VbaToken
 from ..parser.nodes import (
     BodyNode,
+    IfBlockNode,
     LeafStatementNode,
     ModuleNode,
     ProcedureNode,
     Span,
+    StatementNode,
     TypeNode,
     WithBlockNode,
     is_leaf_statement,
@@ -104,6 +106,8 @@ def module_types(
             continue
         fields: dict[str, TypeFieldInfo] = {}
         for field in member.fields:
+            if is_inactive_node(activity, field):
+                continue
             # Bounds a module Const or Enum member states are read too, and
             # bounds that cannot be read still make the field fixed (issue #366).
             bounds = _bounds_tokens(source, field.span) if field.is_array else None
@@ -350,6 +354,12 @@ def walk_with_subjects(
             child = getattr(node, "body", None)
             if not isinstance(child, list):
                 continue
+            if isinstance(node, IfBlockNode) and node.branches:
+                header_span = node.branches[0].header_span
+                visit(
+                    StatementNode(span=header_span, raw=source[header_span.start : header_span.end]),
+                    current,
+                )
             headers = block_header_statements(source, node)
             before = headers.before
             if before is not None:
