@@ -42,7 +42,7 @@ from ...types.type_names import normalize_type
 from ..context import PushFn
 from ..walker import (
     active_module_members,
-    for_each_statement,
+    for_each_statement_with_headers,
     statement_and_branch_spans,
     statement_tokens_after_leading_label,
     token_name,
@@ -118,7 +118,7 @@ def check_class_instance_values(
                     _Statement(span, statement_tokens_after_leading_label(source, span))
                 )
 
-        for_each_statement(member.body, collect, activity)
+        for_each_statement_with_headers(source, member.body, collect, activity)
         instances: dict[str, _Instance] = {}
         for local in locals_:
             lower = local.name.lower()
@@ -226,11 +226,11 @@ def _check_statement(
             continue
         indexed = _raw(_at(toks, i + 3)) == "("
         from ...completion.member_access import signature_declares_parameters
-        indexes_result = indexed and not signature_declares_parameters(member.signature)
         close = match_paren_from(list(toks), i + 3) if indexed else i + 2
         if close < 0:
             i += 1
             continue
+        indexes_result = indexed and close > i + 4 and not signature_declares_parameters(member.signature)
         after = _at(toks, close + 1)
         before = _at(toks, i - 1)
         first = 1 if head in ("set", "let") else 0

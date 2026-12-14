@@ -22,7 +22,7 @@ def test_oracle_cases_load() -> None:
 def test_audit_loads_and_matches_manifest() -> None:
     audit = load_audit()
     manifest = load_manifest()
-    assert len(audit) == manifest["diagnosticCodeCount"] == 230
+    assert len(audit) == manifest["diagnosticCodeCount"] == 232
     assert {a.code for a in audit} == set(manifest["diagnosticCodes"])
     assert all(a.status in ("vbe-oracle-verified", "spec-derived") for a in audit)
 

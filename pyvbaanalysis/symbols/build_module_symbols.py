@@ -258,7 +258,12 @@ def _build_event(event: EventNode, module_name: str, flat: list[VbaSymbol]) -> V
     return symbol
 
 
-def _build_type(node: TypeNode, module_name: str, flat: list[VbaSymbol]) -> VbaSymbol:
+def _build_type(
+    node: TypeNode,
+    module_name: str,
+    flat: list[VbaSymbol],
+    activity: ConditionalActivityTracker | None = None,
+) -> VbaSymbol:
     children: list[VbaSymbol] = []
     symbol = VbaSymbol(
         name=node.name,
@@ -270,6 +275,8 @@ def _build_type(node: TypeNode, module_name: str, flat: list[VbaSymbol]) -> VbaS
         children=children,
     )
     for field_node in node.fields:
+        if _is_inactive(activity, field_node.span):
+            continue
         field_symbol = VbaSymbol(
             name=field_node.name,
             kind=VbaSymbolKind.TYPE_FIELD,
@@ -280,13 +287,19 @@ def _build_type(node: TypeNode, module_name: str, flat: list[VbaSymbol]) -> VbaS
             as_type=field_node.as_type,
             fixed_length=field_node.fixed_length,
             is_array=True if field_node.is_array else None,
+            array_bounds=field_node.array_bounds,
         )
         children.append(field_symbol)
         flat.append(field_symbol)
     return symbol
 
 
-def _build_enum(node: EnumNode, module_name: str, flat: list[VbaSymbol]) -> VbaSymbol:
+def _build_enum(
+    node: EnumNode,
+    module_name: str,
+    flat: list[VbaSymbol],
+    activity: ConditionalActivityTracker | None = None,
+) -> VbaSymbol:
     children: list[VbaSymbol] = []
     symbol = VbaSymbol(
         name=node.name,
@@ -298,6 +311,8 @@ def _build_enum(node: EnumNode, module_name: str, flat: list[VbaSymbol]) -> VbaS
         children=children,
     )
     for member in node.members:
+        if _is_inactive(activity, member.span):
+            continue
         member_symbol = VbaSymbol(
             name=member.name,
             kind=VbaSymbolKind.ENUM_MEMBER,
@@ -366,11 +381,11 @@ def build_module_symbols(
             root_children.append(proc)
             flat.append(proc)
         elif isinstance(member, TypeNode):
-            type_symbol = _build_type(member, module_name, flat)
+            type_symbol = _build_type(member, module_name, flat, activity)
             root_children.append(type_symbol)
             flat.append(type_symbol)
         elif isinstance(member, EnumNode):
-            enum_symbol = _build_enum(member, module_name, flat)
+            enum_symbol = _build_enum(member, module_name, flat, activity)
             root_children.append(enum_symbol)
             flat.append(enum_symbol)
         elif isinstance(member, VariableGroupNode):
@@ -396,7 +411,7 @@ def build_module_symbols(
         attributes=module_attributes,
     )
 
-    def_types = _module_def_types(source)
+    def_types = _module_def_types(source, activity)
     implicit_locals = (
         _module_implicit_locals(source, module, root_children)
         if def_types and _OPTION_EXPLICIT_RE.search(source) is None
@@ -471,12 +486,16 @@ _WS = "[" + re.escape(JS_WHITESPACE) + "]"
 _DEF_TYPE_RANGE_RE = re.compile(r"^" + _WS + r"*([A-Za-z])" + _WS + r"*(?:-" + _WS + r"*([A-Za-z]))?" + _WS + r"*\Z")
 
 
-def _module_def_types(source: str) -> dict[str, str]:
+def _module_def_types(
+    source: str, activity: ConditionalActivityTracker | None = None
+) -> dict[str, str]:
     """The type each first letter gives a name declared with no type, from the
     module's DefType lines: ``DefInt A-Z``, ``DefStr S, T-U`` (MS-VBAL 5.2.2;
     XLIDE issue #285, measured in Excel 16.0)."""
     out: dict[str, str] = {}
     for match in _DEF_TYPE_RE.finditer(source):
+        if activity is not None and activity.is_inactive(Span(match.start(), match.end())):
+            continue
         type_ = _DEF_TYPE_NAMES[match.group(1).lower()]
         for range_ in match.group(2).split(","):
             ends = _DEF_TYPE_RANGE_RE.match(range_)

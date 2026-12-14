@@ -38,8 +38,14 @@ from ...parser.nodes import (
     TypeNode,
     VariableGroupNode,
 )
-from ...symbols.symbol_model import ModuleSymbolKind, ModuleSymbols, VbaProjectClassMembers
-from ...types.type_inference import type_environment_for
+from ...symbols.symbol_model import (
+    ModuleSymbolKind,
+    ModuleSymbols,
+    VbaProjectClassMembers,
+    VbaSymbol,
+    VbaSymbolKind,
+)
+from ...types.type_inference import procedure_symbol_for, type_environment_for
 from ...types.type_names import is_known_scalar_type, normalize_type
 from ..call_extraction import string_literal_value
 from ..context import PushFn, is_object_module_kind
@@ -54,6 +60,7 @@ from ..walker import (
     for_each_statement,
     for_each_variable_group,
     is_inactive_node,
+    statement_and_branch_spans,
     statement_tokens,
     statement_tokens_after_leading_label,
     token_name,
@@ -149,8 +156,10 @@ def check_me_outside_object_module(module_kind: ModuleSymbolKind, source: str, p
             for i, tok in enumerate(toks):
                 if token_text(tok) != "me":
                     continue
-                if i > 0 and toks[i - 1].raw_text == ".":
+                if i > 0 and toks[i - 1].raw_text in (".", "!"):
                     continue  # a member named Me, not the Me keyword
+                if i + 1 < len(toks) and toks[i + 1].raw_text == ":=":
+                    continue  # a named argument label `Foo Me:=1`
                 push(
                     "meOutsideObjectModule",
                     "'Me' is only valid in a class, document, or UserForm module.",
@@ -197,6 +206,8 @@ def check_with_events_declarations(
             if not is_object_module_kind(module_kind):
                 push("withEventsDeclaration", f"WithEvents variable '{decl.name}' is only valid in class, document, or UserForm modules.", name_span)
                 continue
+            if group.modifier.lower() == "public":
+                push("withEventsDeclaration", f"WithEvents variable '{decl.name}' cannot be declared Public.", name_span)
             if decl.is_new:
                 push("withEventsDeclaration", f"WithEvents variable '{decl.name}' cannot be declared As New.", name_span)
             if decl.is_array:
@@ -519,38 +530,35 @@ def check_raise_event_targets(source: str, mod: ModuleNode, activity: Conditiona
             exact = all(not param.optional and not param.param_array for param in member.params)
             events[key] = None if key in events or not exact else len(member.params)
 
-    def on_line(line_span: Span) -> None:
-        if activity is not None and activity.is_inactive(line_span):
-            return
-        # A single physical line can carry several `:`-separated statements
-        # (e.g. `RaiseEvent A: RaiseEvent B`), so check every RaiseEvent on it.
-        for name, hit_span, argument_count in _raise_event_target_hits(source, line_span):
-            key = name.lower()
-            if key in events:
-                expected = events[key]
-                if expected is not None and argument_count is not None and argument_count != expected:
-                    plural = "" if expected == 1 else "s"
-                    error = (
-                        "Wrong number of arguments or invalid property assignment"
-                        if argument_count > expected
-                        else "Argument not optional"
-                    )
-                    push(
-                        "raiseEventArgumentCount",
-                        f"Event '{name}' takes {expected} argument{plural}, and RaiseEvent passes "
-                        f"{argument_count}. This is a VBE compile error: {error}.",
-                        hit_span,
-                    )
-                continue
-            push(
-                "raiseEventUndeclaredEvent",
-                f"Event '{name}' is not declared in this module, so it cannot be raised with RaiseEvent.",
-                hit_span,
-            )
+    def visit(stmt: LeafStatementNode) -> None:
+        for span in statement_and_branch_spans(stmt):
+            for name, hit_span, argument_count in _raise_event_target_hits(source, span):
+                key = name.lower()
+                if key in events:
+                    expected = events[key]
+                    if expected is not None and argument_count is not None and argument_count != expected:
+                        plural = "" if expected == 1 else "s"
+                        error = (
+                            "Wrong number of arguments or invalid property assignment"
+                            if argument_count > expected
+                            else "Argument not optional"
+                        )
+                        push(
+                            "raiseEventArgumentCount",
+                            f"Event '{name}' takes {expected} argument{plural}, and RaiseEvent passes "
+                            f"{argument_count}. This is a VBE compile error: {error}.",
+                            hit_span,
+                        )
+                    continue
+                push(
+                    "raiseEventUndeclaredEvent",
+                    f"Event '{name}' is not declared in this module, so it cannot be raised with RaiseEvent.",
+                    hit_span,
+                )
 
     for member in active_module_members(mod, activity):
         if isinstance(member, ProcedureNode):
-            for_each_procedure_body_line(source, member, on_line)
+            for_each_statement(member.body, visit, activity)
 
 
 # The whole-number ranges a ByVal Event parameter converts a literal to.
@@ -589,8 +597,13 @@ def check_raise_event_arguments(
         if not isinstance(member, ProcedureNode):
             continue
         env = type_environment_for(symbols, member)
+        proc_sym = procedure_symbol_for(symbols, member)
 
-        def on_line(line_span: Span, env: Mapping[str, str] = env) -> None:
+        def on_line(
+            line_span: Span,
+            env: Mapping[str, str] = env,
+            proc_sym: VbaSymbol | None = proc_sym,
+        ) -> None:
             if activity is not None and activity.is_inactive(line_span):
                 return
             toks = statement_tokens(source, line_span)
@@ -613,7 +626,14 @@ def check_raise_event_arguments(
                 event_name = toks[start + 1].raw_text
                 for k, slot in enumerate(slots):
                     _check_raise_event_slot(
-                        params[k] if k < len(params) else None, slot, event_name, line_span, env, push
+                        params[k] if k < len(params) else None,
+                        slot,
+                        event_name,
+                        line_span,
+                        env,
+                        symbols,
+                        proc_sym,
+                        push,
                     )
 
         for_each_procedure_body_line(source, member, on_line)
@@ -625,6 +645,8 @@ def _check_raise_event_slot(
     event_name: str,
     line_span: Span,
     env: Mapping[str, str],
+    symbols: ModuleSymbols,
+    proc_sym: VbaSymbol | None,
     push: PushFn,
 ) -> None:
     """One argument slot of checkRaiseEventArguments (upstream's slots.forEach body)."""
@@ -648,11 +670,27 @@ def _check_raise_event_slot(
         and slot[0].kind is TokenKind.IDENTIFIER
         and expected != "variant"
     ):
-        actual = normalize_type(env.get(slot[0].raw_text.lower()))
+        arg_lower = slot[0].raw_text.lower()
+        is_constant = any(
+            c.kind is VbaSymbolKind.CONSTANT and c.name.lower() == arg_lower
+            for c in ((proc_sym.children if proc_sym is not None else None) or ())
+        ) or any(
+            c.kind in (VbaSymbolKind.CONSTANT, VbaSymbolKind.ENUM_MEMBER)
+            and c.name.lower() == arg_lower
+            for c in (symbols.root.children or ())
+        )
+        if is_constant:
+            return
+        actual = normalize_type(env.get(arg_lower))
+        same_by_ref = (
+            actual == expected
+            or (actual == "longlong" and expected == "longptr")
+            or (actual == "longptr" and expected == "longlong")
+        )
         if (
             actual
             and actual != "variant"
-            and actual != expected
+            and not same_by_ref
             and is_known_scalar_type(actual)
             and is_known_scalar_type(expected)
         ):
@@ -772,6 +810,16 @@ def check_event_handler_module_scope(
     actual_document_type = event_handler_document_type_for_context(
         module_name, module_kind, document_type
     )
+    # A class, document or UserForm module can wire `Workbook_Open` etc. via
+    # a `WithEvents Workbook As Excel.Workbook` field of the same name.
+    with_events_names: set[str] = set()
+    if module_kind is not ModuleSymbolKind.STANDARD:
+        for member in active_module_members(mod, activity):
+            if not isinstance(member, VariableGroupNode) or member.is_const or not member.with_events:
+                continue
+            for decl in member.declarations:
+                if activity is None or not activity.is_inactive(decl.span):
+                    with_events_names.add(decl.name.lower())
     for member in active_module_members(mod, activity):
         if not isinstance(member, ProcedureNode) or member.proc_kind is not ProcKind.SUB:
             continue
@@ -779,6 +827,10 @@ def check_event_handler_module_scope(
         if event is None:
             continue
         if actual_document_type == event.document_type:
+            continue
+        underscore = member.name.find("_")
+        prefix = (member.name[:underscore] if underscore >= 0 else member.name[:-1]).lower()
+        if prefix in with_events_names:
             continue
         module_description = (
             f"{_describe_event_document_type(actual_document_type)} document module"

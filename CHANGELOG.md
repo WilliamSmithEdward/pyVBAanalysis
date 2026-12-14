@@ -5,6 +5,26 @@ All notable changes to pyVBAanalysis are recorded here. The format follows
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): a minor version
 per milestone.
 
+## 3.1.0 - 2026-12-14
+
+Sync the analyzer and evidence data to XLIDE 11.6.1+35 (commit bec7f6e). The
+catalogue grows from 227 rules and 230 codes to 229 rules and 232 codes; the
+oracle corpus stays at 20,931 cases.
+
+* Add `unused-label` for line labels never targeted by `GoTo`, `GoSub`,
+  `On Error GoTo`, or `Resume`.
+* Add `empty-string-literal` recommending `vbNullString` over `""` (skipping
+  `StrPtr("")`, directives, `Attribute` lines, and `Declare` calls).
+* Honor Rubberduck `'@EntryPoint` and host annotations when judging unused
+  private procedures, and keep Rubberduck member annotations transparent to
+  doc-comment attachment.
+* Add VBE7 runtime parameter types and enum type linting (`is_known_enum_type`
+  and runtime table signatures).
+* Catch bare expression calls missing required arguments, and port eight
+  rounds of oracle-verified correctness fixes across parser, symbols,
+  project index, dataflow, control flow, arrays, declarations, expressions,
+  runtime values, Access SQL, and object/collection/file state rules.
+
 ## 3.0.5 - 2026-12-07
 
 Sync the analyzer and evidence data to XLIDE 11.2.19 (commit b3f91bd). The

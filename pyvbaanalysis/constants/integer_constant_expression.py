@@ -77,7 +77,7 @@ def parse_vba_integer_literal(raw: str) -> int | None:
         # Long, so &H80000000 is -2147483648. An `&` suffix makes a short literal
         # a Long (&HFFFF& is 65535) but still wraps at 32 bits; a `^` suffix
         # (LongLong) does not wrap here.
-        fits16 = len(digits) <= 4 if hex_match else value <= 0xFFFF
+        fits16 = value <= 0xFFFF
         if suffix != "&" and suffix != "^" and fits16 and value > 0x7FFF:
             return value - 0x10000
         if suffix != "^" and 0x7FFFFFFF < value <= 0xFFFFFFFF:

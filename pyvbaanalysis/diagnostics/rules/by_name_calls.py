@@ -35,7 +35,7 @@ from ...lexer.token_kinds import TokenKind, VbaToken
 from ...parser.nodes import LeafStatementNode, ModuleNode, ProcedureNode, Span
 from ...symbols.symbol_model import ModuleSymbols
 from ...types.type_inference import type_environment_for
-from ...types.type_names import normalize_type
+from ...types.type_names import is_known_scalar_type, normalize_type
 from ..call_extraction import string_literal_value
 from ..context import PushFn, statement_tokens
 from ..walker import (
@@ -111,8 +111,12 @@ def check_by_name_calls(
 
 def _arguments_after(toks: Sequence[VbaToken], name: int) -> list[list[VbaToken]]:
     """The arguments after `toks[name]`: in parentheses, or to the end of a call statement."""
-    paren = _raw(toks, name + 1) == "("
-    close = match_paren_from(toks, name + 1) if paren else len(toks)
+    starts_with_paren = _raw(toks, name + 1) == "("
+    match_close = match_paren_from(toks, name + 1) if starts_with_paren else -1
+    # `Application.Run ("MyMacro"), 1` has a parenthesized first argument in a call
+    # statement, not a parenthesized argument list.
+    paren = starts_with_paren and match_close >= 0 and _raw(toks, match_close + 1) != ","
+    close = match_close if paren else len(toks)
     out: list[list[VbaToken]] = []
     current: list[VbaToken] = []
     depth = 0
@@ -214,7 +218,9 @@ def _check_call_by_name(
             _span_of(span, call_type),
         )
         return
-    # `CallByName c, "P", VbLet, 5` with P a Property Get alone (XLIDE issue #408).
+    # `CallByName c, "P", VbLet, 5` with P a scalar Property Get alone (XLIDE issue #408).
+    # When Property Get returns an object (e.g. Range), VbLet assigns its default property.
+    getter_return = normalize_type(found.returns)
     if (
         found.kind == "property"
         and kind == "let"
@@ -222,6 +228,8 @@ def _check_call_by_name(
         and not found.set_accessor
         and found.writable is not True
         and found.signature is not None
+        and getter_return is not None
+        and is_known_scalar_type(getter_return)
     ):
         push(
             "runtimeMemberNotFound",
@@ -316,6 +324,13 @@ def _check_application_run(
 ) -> None:
     args = _arguments_after(toks, at)
     macro = args[0] if args else None
+    while (
+        macro is not None
+        and len(macro) >= 2
+        and macro[0].raw_text == "("
+        and match_paren_from(macro, 0) == len(macro) - 1
+    ):
+        macro = macro[1:-1]
     if macro is None or len(macro) != 1 or macro[0].kind is not TokenKind.STRING_LITERAL:
         return
     name = string_literal_value(macro[0].raw_text)

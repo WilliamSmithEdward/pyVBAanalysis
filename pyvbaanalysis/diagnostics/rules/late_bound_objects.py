@@ -218,25 +218,27 @@ def _check_procedure(
             _check_members(node.span, toks[1 : then if then > 0 else len(toks)], states, push)
             # JavaScript's `toks.slice(1, then)`, a negative `then` counting from the end.
             condition = toks[1:then]
-            for branch in node.single_line_if_branches:
+            for b, branch in enumerate(node.single_line_if_branches):
                 if set_assignment_target(source, branch) is not None:
                     forget(names_in(source, branch))
                     continue
-                arm_toks = [
-                    tok
-                    for tok in statement_tokens_after_leading_label(source, branch)
-                    if token_text(tok) != "else"
-                ]
+                raw_arm_toks = statement_tokens_after_leading_label(source, branch)
+                is_else_branch = b > 0 or token_text(_at(raw_arm_toks, 0)) == "else"
+                arm_toks = [tok for tok in raw_arm_toks if token_text(tok) != "else"]
                 # `If fso.FileExists(p) Then fso.DeleteFile p` deletes only what is
-                # there, and leaves no p either way.
-                guarded = next(
-                    (
-                        (lower, state)
-                        for lower, state in states.items()
-                        if isinstance(state, _FsoState)
-                        and _deletes_what_it_tests(condition, arm_toks, lower) is not None
-                    ),
-                    None,
+                # there, and leaves no p either way. Never apply to an Else arm.
+                guarded = (
+                    next(
+                        (
+                            (lower, state)
+                            for lower, state in states.items()
+                            if isinstance(state, _FsoState)
+                            and _deletes_what_it_tests(condition, arm_toks, lower) is not None
+                        ),
+                        None,
+                    )
+                    if not is_else_branch and len(node.single_line_if_branches) == 1
+                    else None
                 )
                 if guarded is not None and isinstance(guarded[1], _FsoState):
                     deleted = _deletes_what_it_tests(condition, arm_toks, guarded[0])
@@ -260,8 +262,8 @@ def _check_procedure(
             lower = target[0].lower()
             eq = next((k for k, tok in enumerate(toks) if tok.raw_text == "="), -1)
             value = list(toks[eq + 1 :])
+            _check_members(node.span, value, states, push)
             created = _created_object(value, states)
-            _check_members(node.span, toks[eq + 1 :], states, push)
             # `Set ts = fso.CreateTextFile(p)` reads fso, which stays followed with
             # what the call did to its files (XLIDE issue #685).
             named = set(names_in(source, node.span))
@@ -687,18 +689,31 @@ def _file_operation(
         state.files[file] = "empty"
         return
     if member == "opentextfile":
-        mode = _io_mode(toks, i + 3)
-        create = literal(2) == "true"
-        if fact == "absent" and (mode == "none" or mode == 1 or (mode == 8 and not create)):
+        mode_arg = literal(1)
+        open_mode: int | str | None = (
+            "none"
+            if len(args) < 2
+            else 1
+            if mode_arg in ("1", "forreading")
+            else 2
+            if mode_arg in ("2", "forwriting")
+            else 8
+            if mode_arg in ("8", "forappending")
+            else None
+        )
+        create_arg = literal(2)
+        create = create_arg in ("true", "-1", "1")
+        definitely_no_create = len(args) < 3 or create_arg in ("false", "0")
+        if fact == "absent" and definitely_no_create and open_mode in ("none", 1, 8):
             push(
                 "runtimeArgumentValue",
                 f"{member_tok.raw_text} finds no {shown}, which this procedure deleted. This will "
                 "raise Run-time error '53': File not found.",
                 at(member_tok),
             )
-        if mode == 2 and (create or fact != "absent"):
+        if open_mode == 2 and (create or fact != "absent"):
             state.files[file] = "empty"
-        elif mode == 8 and create and fact == "absent":
+        elif open_mode == 8 and create and fact == "absent":
             state.files[file] = "empty"
         return
     if fact == "absent":

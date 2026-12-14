@@ -292,17 +292,28 @@ def extract_call(source: str, span: Span) -> CallArguments | None:
         return None
 
     explicit_call = token_text(toks[start_index]) == "call"
-    next_tok = toks[callee_idx + 1] if callee_idx + 1 < len(toks) else None
+    suffix_tok = toks[callee_idx + 1] if callee_idx + 1 < len(toks) else None
+    after_callee_idx = (
+        callee_idx + 2
+        if (
+            suffix_tok is not None
+            and suffix_tok.start == toks[callee_idx].end
+            and len(suffix_tok.raw_text) == 1
+            and suffix_tok.raw_text in "$%&!#@^"
+        )
+        else callee_idx + 1
+    )
+    next_tok = toks[after_callee_idx] if after_callee_idx < len(toks) else None
     if explicit_call:
         if next_tok is not None and next_tok.kind is TokenKind.PUNCTUATION and next_tok.raw_text == "(":
-            inner = _explicit_call_inner_args(toks, callee_idx + 1)
+            inner = _explicit_call_inner_args(toks, after_callee_idx)
             if inner is None:
                 return None  # unbalanced - the parentheses rule reports this
             arg_toks = inner
         else:
             arg_toks = []  # `Call Foo` with no parameter list
     else:
-        arg_toks = _until_colon_or_else(toks[callee_idx + 1 :])
+        arg_toks = _until_colon_or_else(toks[after_callee_idx:])
 
     split = empty_arg_split() if not arg_toks else split_arg_slots(arg_toks, slice_start)
     return CallArguments(
@@ -431,10 +442,21 @@ def extract_qualified_call(
     if lookup_key not in module_signatures or module_qualifier_shadowed(qualifier, source_names):
         return None
 
-    next_tok = toks[qualifier_idx + 3] if qualifier_idx + 3 < len(toks) else None
+    suffix_tok = toks[qualifier_idx + 3] if qualifier_idx + 3 < len(toks) else None
+    after_callee_idx = (
+        qualifier_idx + 4
+        if (
+            suffix_tok is not None
+            and suffix_tok.start == callee.end
+            and len(suffix_tok.raw_text) == 1
+            and suffix_tok.raw_text in "$%&!#@^"
+        )
+        else qualifier_idx + 3
+    )
+    next_tok = toks[after_callee_idx] if after_callee_idx < len(toks) else None
     if explicit_call:
         if next_tok is not None and next_tok.kind is TokenKind.PUNCTUATION and next_tok.raw_text == "(":
-            inner = _explicit_call_inner_args(toks, qualifier_idx + 3)
+            inner = _explicit_call_inner_args(toks, after_callee_idx)
             if inner is None:
                 return None
             arg_toks = inner
@@ -442,12 +464,21 @@ def extract_qualified_call(
             arg_toks = []
     else:
         if next_tok is not None and next_tok.raw_text == "(":
-            return None  # expression_calls handles parenthesized forms
+            close = match_paren_from(toks, after_callee_idx)
+            # `M2.Two (1), 2` is a call statement with a parenthesized first argument,
+            # not a single parenthesized call expression.
+            if close < 0 or _raw_at(toks, close + 1) != ",":
+                return None  # expression_calls handles parenthesized forms
         if next_tok is not None:
-            gap = source[span.start + callee.end : span.start + next_tok.start]
+            prev_end = (
+                suffix_tok.end
+                if (after_callee_idx == qualifier_idx + 4 and suffix_tok is not None)
+                else callee.end
+            )
+            gap = source[span.start + prev_end : span.start + next_tok.start]
             if not any(c.isspace() for c in gap):
                 return None
-        arg_toks = toks[qualifier_idx + 3 :]
+        arg_toks = _until_colon_or_else(toks[after_callee_idx:])
 
     depth = 0
     for k in range(qualifier_idx + 3, len(toks)):
@@ -491,11 +522,7 @@ def validate_arity(
         return
     display_name = _call_display_name(sig, call)
     params = sig.params
-    required = len(params)
-    for k, param in enumerate(params):
-        if param.optional or param.param_array:
-            required = k
-            break
+    required = sum(1 for p in params if not p.optional and not p.param_array)
     has_param_array = any(p.param_array for p in params)
     maximum: float = math.inf if has_param_array else len(params)
 
@@ -546,6 +573,11 @@ def validate_arity(
                 Span(call.slice_start + named[0][0].start, call.slice_start + named[0][0].end),
             )
             return
+        first_named = next((k for k, s in enumerate(call.slots) if is_named_slot(s)), -1)
+        positional_bound: set[str] = set()
+        for k in range(min(first_named, len(params))):
+            if call.slots[k] and not params[k].param_array:
+                positional_bound.add(strip_header_brackets(params[k].name).lower())
         seen: set[str] = set()
         for slot in named:
             raw = strip_header_brackets(slot[0].raw_text)
@@ -570,7 +602,7 @@ def validate_arity(
                     Span(call.slice_start + slot[0].start, call.slice_start + slot[0].end),
                 )
                 continue
-            if lower in seen:
+            if lower in seen or lower in positional_bound:
                 push(
                     "argumentCount",
                     f"Named argument already specified: '{raw}' is supplied more than "
@@ -583,7 +615,6 @@ def validate_arity(
         # argument, by position or by name (XLIDE issue #410, measured in Excel
         # 16.0). The names were all good, or a report above stands instead.
         if not slot_order_reported and len(seen) == len(named):
-            first_named = next((k for k, s in enumerate(call.slots) if is_named_slot(s)), -1)
             missing = next(
                 (
                     p
@@ -651,7 +682,12 @@ def validate_arity(
         # one-line If's branch (XLIDE issue #1726).
         if call.explicit_call and n == 0 and _call_arguments_outside_parentheses(source, call):
             return
-        missing_param = params[n] if n < required else None
+        missing_param = (
+            next((p for p in params[n:] if not p.optional and not p.param_array), None)
+            or next((p for p in params if not p.optional and not p.param_array), None)
+            if n < required
+            else None
+        )
         # Too few is "Argument not optional", except for the VBA functions the VBE
         # parses as its own syntax, where it is a Syntax error (measured in Excel,
         # Word, PowerPoint and Access 16.0).
@@ -682,7 +718,7 @@ def validate_arity(
 # are checked first ("Type mismatch"), and FileAttr, whose second argument the
 # VBE does not require (XLIDE #1667).
 _SYNTAX_WHEN_SHORT: frozenset[str] = frozenset({
-    "len", "lenb", "instr", "instrb", "strcomp", "string$",
+    "len", "lenb", "instr", "instrb", "strcomp", "string", "string$",
     "cbool", "cbyte", "ccur", "cdate", "cdbl", "cint", "clng", "clnglng", "clngptr", "csng", "cstr", "cvar",
     "cverr", "abs", "int", "fix", "sgn", "lbound", "ubound",
 })

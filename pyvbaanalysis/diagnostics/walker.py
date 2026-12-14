@@ -97,6 +97,16 @@ def active_module_members(
     return [member for member in mod.members if not is_inactive_node(activity, member)]
 
 
+def _if_opening_statement(source: str, node: BodyNode) -> StatementNode | None:
+    """A block If's own line: `If 10 / d > 1 Then` evaluates its condition as a
+    statement does (XLIDE issue #492). Its ElseIf lines are statements of the
+    body already."""
+    if not isinstance(node, IfBlockNode) or not node.branches:
+        return None
+    opening = node.branches[0].header_span
+    return StatementNode(span=opening, raw=source[opening.start : opening.end])
+
+
 def for_each_statement_with_headers(
     source: str,
     body: Sequence[BodyNode],
@@ -108,7 +118,12 @@ def for_each_statement_with_headers(
     (block_header_statements, XLIDE issue #233). For a rule that judges an
     expression wherever it stands."""
     _walk_with_headers(
-        body, activity, visit, visit, lambda node: block_header_statements(source, node)
+        body,
+        activity,
+        visit,
+        visit,
+        lambda node: block_header_statements(source, node),
+        lambda node: _if_opening_statement(source, node),
     )
 
 
@@ -231,22 +246,13 @@ def _walk_procedure_body(
         for callback in header_callbacks:
             callback(stmt)
 
-    def opening_of(node: BodyNode) -> StatementNode | None:
-        # A block If's own line: `If 10 / d > 1 Then` evaluates its condition as a
-        # statement does (XLIDE issue #492). Its ElseIf lines are statements of the
-        # body already.
-        if not isinstance(node, IfBlockNode) or not node.branches:
-            return None
-        opening = node.branches[0].header_span
-        return StatementNode(span=opening, raw=source[opening.start : opening.end])
-
     _walk_with_headers(
         body,
         activity,
         visit,
         visit_header,
         lambda node: block_header_statements(source, node),
-        opening_of,
+        lambda node: _if_opening_statement(source, node),
     )
 
 

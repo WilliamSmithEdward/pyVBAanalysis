@@ -68,8 +68,15 @@ def _host_object_held(value: Sequence[VbaToken], declared: AbstractSet[str]) -> 
     # Word's own Document (issue #438).
     if len(value) == 1 and (last == "activedocument" or last == "thisdocument") and last not in declared:
         return "Document"
+    names_receiver = (
+        token_text(_at(value, len(value) - 3))
+        if len(value) >= 3 and _raw(value, len(value) - 2) == "."
+        else None
+    )
     if last == "names" and (
-        "names" not in declared if len(value) == 1 else _raw(value, len(value) - 2) == "."
+        "names" not in declared
+        if len(value) == 1
+        else names_receiver in ("activeworkbook", "thisworkbook", "application")
     ):
         return "Names"
     # Excel's ActiveSheet, whichever kind of sheet it is: a Collection parameter

@@ -154,8 +154,8 @@ def _receiver_before(
         return _collection_element_receiver(toks, open_index, declared_type_of)
 
     # A bare identifier, and not itself the tail of a longer chain: a chain like
-    # `a.b.c` would need b's return type, which is a different question.
-    if dot_index >= 2 and toks[dot_index - 2].raw_text == ".":
+    # `a.b.c` or `a!b.c` would need b's return type, which is a different question.
+    if dot_index >= 2 and toks[dot_index - 2].raw_text in (".", "!"):
         return None
     name = token_name(prev)
     if not name:

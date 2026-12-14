@@ -36,8 +36,13 @@ from ...lexer.keyword_table import is_reserved_identifier
 from ...lexer.token_helpers import split_top_level_token_groups
 from ...lexer.token_kinds import VbaToken
 from ...parser.nodes import LeafStatementNode, ProcedureNode, Span
-from ...runtime.vba_runtime import resolve_runtime_function
-from ...symbols.symbol_model import ModuleSymbols, VbaProcedureSignature, VbaSymbol
+from ...runtime.vba_runtime import VbaRuntimeFunction, resolve_runtime_function
+from ...symbols.symbol_model import (
+    ModuleSymbolKind,
+    ModuleSymbols,
+    VbaProcedureSignature,
+    VbaSymbol,
+)
 from ...types.type_inference import type_environment_for
 from ...types.type_names import normalize_type
 from ..call_extraction import (
@@ -91,6 +96,9 @@ def check_argument_count(
     object_names: AbstractSet[str] = frozenset(),
 ) -> ProcedureStatementVisitor:
     same_module_signatures = same_module_callable_signatures(symbols)
+    own_module_lower = (
+        symbols.module_name.lower() if symbols.module_kind is ModuleSymbolKind.STANDARD else None
+    )
     project_signatures = unique_project_type_signatures(project_procedures)
     module_signatures = callable_type_signatures_for(symbols, project_procedures)
     application_members = application_member_names(member_ctx.model)
@@ -121,7 +129,7 @@ def check_argument_count(
             if effective is not None:
                 _validate_callable_arity(
                     source, effective, same_module_signatures, project_signatures, source_names, push, object_names,
-                    application_members, host_model,
+                    application_members, host_model, own_module_lower,
                 )
                 _record_project_qualified_call_span(effective, project_qualified_call_spans)
             for call in expression_calls(
@@ -131,7 +139,7 @@ def check_argument_count(
                     continue
                 _validate_callable_arity(
                     source, call, same_module_signatures, project_signatures, source_names, push, object_names,
-                    application_members, host_model,
+                    application_members, host_model, own_module_lower,
                 )
                 _record_project_qualified_call_span(call, project_qualified_call_spans)
             for member_call in (
@@ -162,7 +170,7 @@ def check_argument_count(
                 ):
                     _validate_callable_arity(
                         source, branch_call, same_module_signatures, project_signatures,
-                        source_names, push, object_names, application_members, host_model,
+                        source_names, push, object_names, application_members, host_model, own_module_lower,
                     )
                     _record_project_qualified_call_span(branch_call, project_qualified_call_spans)
                 for member_call in member_statement_calls(source, branch, member_ctx):
@@ -289,12 +297,22 @@ def _check_unmodelled_arity(
             own = resolve_exact_member_completion(source, name, span.start + tok.end, member_ctx)
             if own is not None and own.definitions is not None:
                 continue
-            statement = i == 2 and raw_at(i + 1) != "(" and raw_at(i + 1) != "="
+            next_col_raw = raw_at(i + 1)
+            next_col = next_col_raw.lower() if next_col_raw is not None else None
+            statement = i == 2 and next_col != "(" and next_col != "="
+            bare_read = (
+                not statement
+                and lower == "item"
+                and not (i == 2 and next_col == "=")
+                and (next_col is None or next_col in _VALUE_AFTER)
+            )
             slots: list[list[VbaToken]] | None
-            if raw_at(i + 1) == "(":
+            if next_col == "(":
                 slots = arguments_at(i + 1)
             elif statement:
                 slots = split_top_level_token_groups(toks, i + 1, ",", len(toks)) if i + 1 < len(toks) else []
+            elif bare_read:
+                slots = []
             else:
                 slots = None
             if slots is not None:
@@ -353,9 +371,11 @@ def _check_unmodelled_arity(
         # `Evaluate()`, `Union(r)`, `Cells(1, 1, 1)`: a bare Excel Global member.
         if (
             not member
+            and raw_at(i - 1) != "!"
             and not bare_callable_source_shadowed(name, source_names)
             and not runtime_callable_source_shadowed(name, source_names)
             and lower not in env
+            and not _module_object_binds(lower, member_ctx)
         ):
             global_member = resolve_host_global_member(name, member_ctx.model)
             signature = (
@@ -420,6 +440,25 @@ def _call_target_span_key(call: CallArguments) -> tuple[int, int]:
     return (call.name_span.start, call.name_span.end)
 
 
+_STRING_SUFFIX_RUNTIME_FALLBACK: frozenset[str] = frozenset(
+    {"chr", "chrw", "dir", "environ", "format"}
+)
+
+
+def _resolve_runtime_for_arity(name: str) -> VbaRuntimeFunction | None:
+    direct = resolve_runtime_function(name)
+    if direct is not None:
+        return direct
+    lower = name.lower()
+    if lower == "string":
+        return resolve_runtime_function("String$")
+    if lower.endswith("$"):
+        base = lower[:-1]
+        if base in _STRING_SUFFIX_RUNTIME_FALLBACK:
+            return resolve_runtime_function(base)
+    return None
+
+
 def _validate_callable_arity(
     source: str,
     call: CallArguments,
@@ -430,19 +469,25 @@ def _validate_callable_arity(
     object_names: AbstractSet[str] = frozenset(),
     application_members: AbstractSet[str] = frozenset(),
     host_model: HostObjectModel | None = None,
+    own_module_lower: str | None = None,
 ) -> None:
     lower = call.lookup_key or call.name.lower()
     # `VBA.CLng()`: VBA's function, measured to take the arguments its bare
     # name does in Excel, Word, PowerPoint and Access 16.0 (XLIDE issue #1414).
     if call.vba_library:
-        runtime = resolve_runtime_function(call.name)
+        runtime = _resolve_runtime_for_arity(call.name)
         runtime_signature = runtime_arity_signature(runtime) if runtime is not None else None
         if runtime_signature is not None:
             validate_arity(source, runtime_signature, call, push)
         return
     if not call.qualifier and bare_callable_source_shadowed(call.name, source_names):
         return
-    candidates = None if call.qualifier else same_module_signatures.get(call.name.lower())
+    candidates = (
+        same_module_signatures.get(call.name.lower())
+        if not call.qualifier
+        or (own_module_lower is not None and call.qualifier.lower() == own_module_lower)
+        else None
+    )
     if candidates is not None:
         if len(candidates) == 1:
             validate_arity(source, candidates[0], call, push)
@@ -470,7 +515,7 @@ def _validate_callable_arity(
             source[call.name_span.start : call.name_span.start + 1] == "[" or not is_reserved_identifier(call.name)
         ):
             return
-        runtime = resolve_runtime_function(call.name)
+        runtime = _resolve_runtime_for_arity(call.name)
         runtime_signature = runtime_arity_signature(runtime) if runtime is not None else None
         if runtime_signature is not None:
             validate_arity(source, runtime_signature, call, push)

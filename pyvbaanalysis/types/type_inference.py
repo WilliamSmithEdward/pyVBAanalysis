@@ -419,7 +419,13 @@ def declared_value_type_for_qualified_source_binding(
     if not matching_values:
         return SourceDeclaredType(resolved=True)
     typed = next((d for d in matching_values if effective_declared_value_type(symbols, d)), None)
-    return SourceDeclaredType(resolved=True, as_type=effective_declared_value_type(symbols, typed) if typed is not None else None)
+    chosen = typed if typed is not None else matching_values[0]
+    return SourceDeclaredType(
+        resolved=True,
+        as_type=effective_declared_value_type(symbols, chosen),
+        kind=chosen.kind,
+        is_array=chosen.is_array is True,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -935,9 +941,18 @@ def by_ref_variable_type_mismatch(
         )
         if declared_type is None or not declared_type.resolved:
             return None
+        if declared_type.kind is VbaSymbolKind.CONSTANT:
+            return None
         name = f"{qualifier}.{member}"
-        actual_raw = declared_type.as_type
         span = Span(slice_start + toks[0].start, slice_start + toks[2].end)
+        if (
+            declared_type.kind is VbaSymbolKind.MODULE_VARIABLE
+            and not declared_type.is_array
+            and not param.is_array
+            and (normalize_type(declared_type.as_type) or "variant") == "variant"
+        ):
+            return ByRefMismatch(name=name, actual="Variant", span=span)
+        actual_raw = declared_type.as_type
     else:
         return None
     actual = normalize_type(actual_raw)

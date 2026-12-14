@@ -61,6 +61,7 @@ from ...parser.nodes import (
     ModuleNode,
     ParenExpr,
     ProcedureNode,
+    SelectBlockNode,
     Span,
     StatementNode,
     TypeOfIsExpr,
@@ -99,13 +100,14 @@ from ..callable_signatures import (
     callable_type_signatures_for,
     source_name_scope_for,
 )
-from ..context import PushFn, statement_tokens
+from ..context import PushFn
 from ..exprwalk import ProcedureExpressionVisitor, for_each_sub_expression
 from ..walker import (
     active_module_members,
     block_footer_line_span,
     block_header_line_span,
     is_inactive_node,
+    statement_tokens_after_leading_label,
     token_text,
 )
 
@@ -122,7 +124,10 @@ def check_type_of_missing_operand(
         if tok.kind is not TokenKind.COMMENT and tok.kind is not TokenKind.NEWLINE
     ]
     for i in range(len(toks) - 1):
-        if (toks[i].canonical_text or toks[i].raw_text).lower() != "typeof":
+        if (
+            (toks[i].canonical_text or toks[i].raw_text).lower() != "typeof"
+            or (i > 0 and toks[i - 1].raw_text in (".", "!"))
+        ):
             continue
         if (toks[i + 1].canonical_text or toks[i + 1].raw_text).lower() != "is":
             continue
@@ -460,7 +465,7 @@ def check_is_operands_in_conditions(
             # Absolute offsets, so the parsed nodes carry the source's spans.
             toks = [
                 dataclasses.replace(tok, start=span.start + tok.start, end=span.start + tok.end)
-                for tok in statement_tokens(source, span)
+                for tok in statement_tokens_after_leading_label(source, span)
                 if tok.kind is not TokenKind.COMMENT
             ]
             end = to(toks)
@@ -484,7 +489,7 @@ def check_is_operands_in_conditions(
                 check(node.span, 1, if_condition_end)
             elif isinstance(node, (DoBlockNode, WhileBlockNode)):
                 header = block_header_line_span(source, node.span)
-                head_toks = statement_tokens(source, header)
+                head_toks = statement_tokens_after_leading_label(source, header)
                 head0 = token_text(head_toks[0] if head_toks else None)
                 head1 = token_text(head_toks[1] if len(head_toks) > 1 else None)
                 from_ = 2 if head0 == "do" and head1 in ("while", "until") else 1 if head0 == "while" else -1
@@ -492,11 +497,19 @@ def check_is_operands_in_conditions(
                     check(header, from_, whole)
                 if isinstance(node, DoBlockNode):
                     footer = block_footer_line_span(source, node.span)
-                    foot_toks = statement_tokens(source, footer)
+                    foot_toks = statement_tokens_after_leading_label(source, footer)
                     if token_text(foot_toks[0] if foot_toks else None) == "loop" and token_text(
                         foot_toks[1] if len(foot_toks) > 1 else None
                     ) in ("while", "until"):
                         check(footer, 2, whole)
+            elif isinstance(node, SelectBlockNode):
+                header = block_header_line_span(source, node.span)
+                head_toks = statement_tokens_after_leading_label(source, header)
+                if (
+                    token_text(head_toks[0] if head_toks else None) == "select"
+                    and token_text(head_toks[1] if len(head_toks) > 1 else None) == "case"
+                ):
+                    check(header, 2, whole)
 
 
 # -- checkTypeOfIsCompatibility (always-False) ------------------------------

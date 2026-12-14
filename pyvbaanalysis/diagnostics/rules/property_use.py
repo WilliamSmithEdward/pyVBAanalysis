@@ -40,7 +40,7 @@ from ..walker import (
 )
 
 # Heads whose `=` compares; any other statement's first top-level `=` assigns.
-_COMPARING_HEADS = frozenset({"if", "elseif", "do", "loop", "while", "select", "case", "for"})
+_COMPARING_HEADS = frozenset({"if", "elseif", "do", "loop", "while", "select", "case", "for", "with"})
 
 
 def _at(toks: Sequence[VbaToken], i: int) -> VbaToken | None:
@@ -192,7 +192,8 @@ def _check_member(
         else _member_misuse(
             member,
             _MemberUse(
-                indexed=close > i + 1,
+                indexed=close > i + 3,
+                has_parens=close > i + 1,
                 after=None if argument_dot else after,
                 target=token_text(_at(toks, first)) != "."
                 and head_chain
@@ -261,6 +262,8 @@ class _MemberUse:
     statement_call: bool
     # A With member assigned: `.M = 1`.
     with_target: bool
+    # Followed by a parenthesized list, empty or not (`c.M()` or `c.M(1)`).
+    has_parens: bool
 
 
 def _member_misuse(member: MemberCompletionEntry, use: _MemberUse) -> tuple[str, str] | None:
@@ -288,7 +291,7 @@ def _member_misuse(member: MemberCompletionEntry, use: _MemberUse) -> tuple[str,
     if member.signature is not None and member.known_value in ("scalar", "empty") and type_ in (None, "variant") and use.after == "." and (use.indexed or required == 0):
         return "variantValueMisuse", "returns a Variant that holds no object to take a member of. This will raise Run-time error '424': Object required."
     # `c.M = 9` with M a Function returning Long (XLIDE issue #423).
-    if member.kind == "method" and scalar and type_ is not None and use.target and not use.indexed:
+    if member.kind == "method" and scalar and type_ is not None and use.target and not use.has_parens:
         return (
             "assignmentToProcedureName",
             f"is a Function returning {_capitalized(type_)}, and a call cannot be assigned to. "
@@ -301,7 +304,7 @@ def _member_misuse(member: MemberCompletionEntry, use: _MemberUse) -> tuple[str,
     # Known to return Empty or a value: one holding an object raises 438
     # instead, and is left alone.
     holds_value = member.known_value == "empty" or member.known_value == "scalar"
-    if member.kind == "method" and writes and not use.indexed and required == 0:
+    if member.kind == "method" and writes and not use.has_parens and required == 0:
         if (type_ is None or type_ == "variant") and holds_value:
             return (
                 "variantValueMisuse",
@@ -346,7 +349,7 @@ def _member_misuse(member: MemberCompletionEntry, use: _MemberUse) -> tuple[str,
     # A plain read of a property is argument-count's (XLIDE issue #224).
     if (
         required > 0
-        and not use.indexed
+        and not use.has_parens
         and not writes
         and not use.set_target
         and not use.statement_call

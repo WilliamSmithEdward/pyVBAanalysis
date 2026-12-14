@@ -158,7 +158,7 @@ _RANGES: dict[str, _Range] = {
     "long": _Range(-2147483648.0, 2147483647.0, "Long"),
     # As doubles these are -2^63 and 2^63; _in_range compares a LongLong exactly.
     "longlong": _Range(-9223372036854775808.0, 9223372036854775807.0, "LongLong"),
-    "single": _Range(-3.402823e38, 3.402823e38, "Single"),
+    "single": _Range(-3.4028235e38, 3.4028235e38, "Single"),
     "double": _Range(-1.7976931348623157e308, 1.7976931348623157e308, "Double"),
     "currency": _Range(-922337203685477.5807, 922337203685477.5807, "Currency"),
     "date": _Range(-657434.0, 2958465.0, "Date"),
@@ -181,7 +181,7 @@ def _arithmetic_result_type(a: str, b: str, op: str) -> str:
     computes it (issue #203): two Bytes make a Byte, so 200 + 100 overflows; a Date
     plus or minus a number, or two Dates added, make a Date, so #12/31/9999# + 1
     overflows; two Dates subtracted make a Double."""
-    if (a == "longlong" or b == "longlong") and (a == "single" or b == "single"):
+    if (a in ("long", "longlong") or b in ("long", "longlong")) and (a == "single" or b == "single"):
         return "double"
     # A Date with a Currency is a Date for + and -, and a Double for *: c + t is
     # VarType 7, t * c VarType 5 (issue #409, measured in Excel 16.0).
@@ -1170,7 +1170,7 @@ class _TypedFolder:
                 return _Typed(value, "longlong", exact=exact)
             fits = "a LongPtr, whose range is at most a LongLong's" if target == "longptr" else "LongLong"
             return _Overflow(span, f"{_CONVERSION_NAMES[callee]}({shown}) does not fit {fits}")
-        stored = inner.value if target in _UNROUNDED_TYPES else _stored_value(inner, target)[0]
+        stored = inner.value if target in _UNROUNDED_TYPES else _stored_value(inner, target, False)[0]
         # A conversion to the type the constant already has is folded away:
         # `-CLng(&H80000000)` wraps, `-CLng(-2147483648#)` overflows (issue #235).
         constant = inner.constant and inner.type == target
@@ -1228,7 +1228,7 @@ class _TypedFolder:
         if op == "/":
             if right.value == 0:
                 return None  # division by zero is another rule's
-            type_name = "currency" if left.type == "currency" or right.type == "currency" else "double"
+            type_name = "double"
             value = left.value / right.value
         elif op == "^":
             type_name = "double"
@@ -1237,7 +1237,8 @@ class _TypedFolder:
                 # 0 ^ -1 raises 5, Invalid procedure call: runtime-value-out-of-range reports it.
                 return None
         elif op in ("\\", "mod"):
-            type_name = _arithmetic_result_type(left.type, right.type, op)
+            raw_type = _arithmetic_result_type(left.type, right.type, op)
+            type_name = raw_type if raw_type in ("byte", "integer", "long") else "long"
             a_value = _round(left.value)
             b_value = _round(right.value)
             if b_value == 0:
@@ -1417,7 +1418,7 @@ def _range_text(type_name: str) -> str:
     return f"{js_number_to_string(bounds.min)} to {js_number_to_string(bounds.max)}"
 
 
-def _stored_value(folded: _Typed, target: str) -> tuple[float, int | None]:
+def _stored_value(folded: _Typed, target: str, wrap_date_to_byte: bool = True) -> tuple[float, int | None]:
     """A folded value converted to a target type, rounded as VBA stores it, with a
     LongLong's exact value."""
     if target in _UNROUNDED_TYPES:
@@ -1428,7 +1429,7 @@ def _stored_value(folded: _Typed, target: str) -> tuple[float, int | None]:
     # A Date goes into a Byte through an Integer, keeping the low byte: -1 stores
     # 255 and 1000 stores 232; past the Integer range it overflows. CByte of one
     # does not wrap (issue #624, measured in Excel 16.0).
-    if folded.type == "date" and target == "byte" and -32768 <= value <= 32767:
+    if wrap_date_to_byte and folded.type == "date" and target == "byte" and -32768 <= value <= 32767:
         return math.fmod(math.fmod(value, 256) + 256, 256), None
     if target == "longlong" and folded.exact is not None:
         return value, folded.exact

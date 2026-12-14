@@ -17,7 +17,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import Any
@@ -45,6 +45,7 @@ from ...parser.nodes import (
     BodyNode,
     DoBlockNode,
     ForBlockNode,
+    IfBlockNode,
     LeafStatementNode,
     ModuleNode,
     OptionNode,
@@ -60,7 +61,6 @@ from ...parser.nodes import (
     WhileBlockNode,
     is_leaf_statement,
     iter_body_nodes,
-    iter_body_nodes_in_context,
 )
 from ...symbols.name_resolution import BareIdentifierContext, BareIdentifierResolutionScope
 from ...symbols.symbol_model import (
@@ -84,6 +84,7 @@ from ...types.type_inference import (
 )
 from ...types.type_names import is_known_scalar_type, normalize_type
 from ..block_headers import block_header_statements
+from ..block_headers import select_arms
 from ..call_extraction import split_arg_slots, string_literal_value
 from ..callable_signatures import (
     procedure_integer_constant_lookup,
@@ -1470,6 +1471,21 @@ def check_redim_preserve_dimensions(
         _check_redim_preserve_dimensions_in_body(source, member.body, {}, activity, push, option_base)
 
 
+@dataclass(slots=True)
+class _RedimBodyFrame:
+    it: Iterator[BodyNode]
+    shapes: dict[str, _RedimTarget]
+    mutated: set[str]
+    target_mutated: set[str] | None
+
+
+@dataclass(slots=True)
+class _RedimBlockDone:
+    shapes: dict[str, _RedimTarget]
+    mutated: set[str]
+    block_mutated: set[str]
+
+
 def _check_redim_preserve_dimensions_in_body(
     source: str,
     body: Sequence[BodyNode],
@@ -1478,36 +1494,71 @@ def _check_redim_preserve_dimensions_in_body(
     push: PushFn,
     base: int,
 ) -> None:
-    # Copy-down, no-leak-up: a block's body starts from a copy of the shapes
-    # learned before the block, and what it learns stays inside it.
-    for node, shapes in iter_body_nodes_in_context(
-        body, dict(initial_shapes), lambda _block, outer: dict(outer), inactive_node_skip(activity)
-    ):
-        if not isinstance(node, StatementNode):
+    # Copy-down, invalidate-mutated-on-exit: a block starts from a copy of the
+    # outer shapes; any name ReDimmed or Erased inside any branch is invalidated
+    # after the block rather than leaking its new shape or keeping a stale one.
+    stack: list[_RedimBodyFrame | _RedimBlockDone] = [
+        _RedimBodyFrame(iter(body), dict(initial_shapes), set(), None)
+    ]
+    while stack:
+        top = stack[-1]
+        if isinstance(top, _RedimBlockDone):
+            stack.pop()
+            for name in top.block_mutated:
+                top.shapes.pop(name, None)
+                top.mutated.add(name)
             continue
-        # After Erase a dynamic array has no bounds, and ReDim Preserve sets
-        # them afresh, the first dimension included (issue #420).
-        toks = statement_tokens_after_leading_label(source, node.span)
-        if token_text(_at(toks, 0)) == "erase":
-            for tok in toks[1:]:
-                erased = token_name(tok)
-                if erased:
-                    shapes.pop(erased.lower(), None)
+        node = next(top.it, None)
+        if node is None:
+            stack.pop()
+            if top.target_mutated is not None:
+                top.target_mutated.update(top.mutated)
             continue
-        for target in _redim_statement_targets(source, node.span):
-            if target.preserve:
-                previous = shapes.get(target.name.lower())
-                reason = (
-                    _redim_preserve_dimension_mismatch(previous, target, base) if previous is not None else None
-                )
-                if reason:
-                    push(
-                        "redimPreserveDimensionChange",
-                        f"ReDim Preserve can only resize the last dimension of '{target.name}'. {reason}",
-                        target.span,
+        if is_inactive_node(activity, node):
+            continue
+        if isinstance(node, StatementNode):
+            # After Erase a dynamic array has no bounds, and ReDim Preserve sets
+            # them afresh, the first dimension included (issue #420).
+            toks = statement_tokens_after_leading_label(source, node.span)
+            if token_text(_at(toks, 0)) == "erase":
+                for tok in toks[1:]:
+                    erased = token_name(tok)
+                    if erased:
+                        lower = erased.lower()
+                        top.shapes.pop(lower, None)
+                        top.mutated.add(lower)
+                continue
+            for target in _redim_statement_targets(source, node.span):
+                lower = target.name.lower()
+                if target.preserve:
+                    previous = top.shapes.get(lower)
+                    reason = (
+                        _redim_preserve_dimension_mismatch(previous, target, base) if previous is not None else None
                     )
-            if target.dimensions:
-                shapes[target.name.lower()] = target
+                    if reason:
+                        push(
+                            "redimPreserveDimensionChange",
+                            f"ReDim Preserve can only resize the last dimension of '{target.name}'. {reason}",
+                            target.span,
+                        )
+                if target.dimensions:
+                    top.shapes[lower] = target
+                    top.mutated.add(lower)
+            continue
+        sub_bodies: Sequence[Sequence[BodyNode]] | None = None
+        if isinstance(node, IfBlockNode):
+            sub_bodies = [branch.body for branch in node.branches]
+        elif isinstance(node, SelectBlockNode):
+            sub_bodies = select_arms(source, node.body)
+        else:
+            child_body = getattr(node, "body", None)
+            if isinstance(child_body, list):
+                sub_bodies = [child_body]
+        if sub_bodies is not None:
+            block_mutated: set[str] = set()
+            stack.append(_RedimBlockDone(top.shapes, top.mutated, block_mutated))
+            for sub_body in reversed(sub_bodies):
+                stack.append(_RedimBodyFrame(iter(sub_body), dict(top.shapes), set(), block_mutated))
 
 
 def _redim_preserve_dimension_mismatch(
@@ -1548,16 +1599,30 @@ def _redim_preserve_dimension_mismatch(
         )
     comparable_count = min(prev_len, cur_len) - 1
     for i in range(comparable_count):
-        before = previous.dimensions[i].key
-        after = current.dimensions[i].key
+        prev_dim = previous.dimensions[i]
+        curr_dim = current.dimensions[i]
+        if prev_dim.upper_value is not None and curr_dim.upper_value is not None:
+            prev_lower = base if prev_dim.lower_value is None else prev_dim.lower_value
+            curr_lower = base if curr_dim.lower_value is None else curr_dim.lower_value
+            if prev_lower != curr_lower or prev_dim.upper_value != curr_dim.upper_value:
+                return f"Dimension {i + 1} changes before the final dimension."
+            continue
+        before = prev_dim.key
+        after = curr_dim.key
         if before and after and before != after:
             return f"Dimension {i + 1} changes before the final dimension."
     final_index = min(prev_len, cur_len) - 1
     if final_index >= 0:
-        before_lower = previous.dimensions[final_index].lower_key
-        after_lower = current.dimensions[final_index].lower_key
-        if before_lower and after_lower and before_lower != after_lower:
-            return f"The lower bound of dimension {final_index + 1} changes under Preserve."
+        prev_final = previous.dimensions[final_index]
+        curr_final = current.dimensions[final_index]
+        if prev_final.lower_value is not None and curr_final.lower_value is not None:
+            if prev_final.lower_value != curr_final.lower_value:
+                return f"The lower bound of dimension {final_index + 1} changes under Preserve."
+        else:
+            before_lower = prev_final.lower_key
+            after_lower = curr_final.lower_key
+            if before_lower and after_lower and before_lower != after_lower:
+                return f"The lower bound of dimension {final_index + 1} changes under Preserve."
     return None
 
 
@@ -2345,11 +2410,41 @@ def _erase_scalar_targets(
 
 
 def _erase_target_looks_variable_like(toks: Sequence[VbaToken]) -> bool:
-    if not token_name(toks[0]):
+    # An array element (`Erase .x(1)`, `Erase t.x(n + 1)`) ends in ')'; keep
+    # the stricter check for those so existing element diagnostics stay intact.
+    ends_in_subscript = len(toks) > 0 and toks[-1].raw_text == ")"
+    if ends_in_subscript:
+        if not token_name(toks[0]):
+            return False
+        if any(tok.raw_text in _ERASE_EXPRESSION_OPERATORS for tok in toks):
+            return False
+        return True
+    starts_with_dot = len(toks) > 1 and toks[0].raw_text == "." and token_name(toks[1]) is not None
+    if not starts_with_dot and (not toks or not token_name(toks[0])):
         return False
-    if any(tok.raw_text in _ERASE_EXPRESSION_OPERATORS for tok in toks):
-        return False
-    return toks[0].raw_text != "("
+    depth = 0
+    for i, tok in enumerate(toks):
+        if tok.raw_text == "(":
+            depth += 1
+            continue
+        if tok.raw_text == ")":
+            depth = max(0, depth - 1)
+            continue
+        if depth > 0:
+            continue
+        # A glued type-declaration character (`Erase a&`, `Erase s$`) is part of the name.
+        if (
+            i > 0
+            and len(tok.raw_text) == 1
+            and tok.raw_text in "$%&!#@^"
+            and tok.start == toks[i - 1].end
+            and token_name(toks[i - 1]) is not None
+            and i == len(toks) - 1
+        ):
+            continue
+        if tok.raw_text in _ERASE_EXPRESSION_OPERATORS:
+            return False
+    return True
 
 
 _ERASE_EXPRESSION_OPERATORS = frozenset({"+", "-", "*", "/", "\\", "^", "&", "=", "<", ">", "<=", ">=", "<>"})
@@ -2636,7 +2731,7 @@ def known_array_shapes_at(
     proc: ProcedureNode,
     activity: ConditionalActivityTracker | None,
     option_base: int,
-) -> Callable[[LeafStatementNode], Mapping[str, FixedArrayBound]]:
+) -> Callable[[BodyNode], Mapping[str, FixedArrayBound]]:
     """known_array_shapes at each statement (issue #180). Where the last
     assignment to reach a statement in a straight line builds an array, the
     statement sees its bounds, though the local is assigned again elsewhere:
@@ -2670,7 +2765,7 @@ def known_array_shapes_at(
     # By the reaching map's id(), with the map kept beside the result.
     results: dict[int, tuple[Any, Mapping[str, FixedArrayBound]]] = {}
 
-    def at(stmt: LeafStatementNode) -> Mapping[str, FixedArrayBound]:
+    def at(stmt: BodyNode) -> Mapping[str, FixedArrayBound]:
         assignments = reaching.get(id(stmt))
         if assignments is None:
             return whole
@@ -2678,6 +2773,9 @@ def known_array_shapes_at(
         if entry is not None and entry[0] is assignments:
             return entry[1]
         next_shapes = dict(whole)
+        for lower in locals_:
+            if lower not in assignments:
+                next_shapes.pop(lower, None)
         for lower, value in assignments.items():
             if lower not in locals_:
                 continue

@@ -156,7 +156,11 @@ def check_duplicate_declarations(
     branches still collide, but locals from different `#If` arms do not, because
     only one of those arms is ever compiled."""
     for proc in members:
-        if not is_procedure_kind(proc.kind):
+        if (
+            not is_procedure_kind(proc.kind)
+            and proc.kind is not VbaSymbolKind.DECLARE
+            and proc.kind is not VbaSymbolKind.EVENT
+        ):
             continue
         def report(sym: VbaSymbol) -> None:
             push(
@@ -177,7 +181,8 @@ def check_duplicate_declarations(
             continue
         for child in proc.children or []:
             if (
-                child.kind in (VbaSymbolKind.LOCAL_VARIABLE, VbaSymbolKind.CONSTANT)
+                child.kind
+                in (VbaSymbolKind.LOCAL_VARIABLE, VbaSymbolKind.CONSTANT, VbaSymbolKind.PARAMETER)
                 and child.name.lower() == proc.name.lower()
                 and not (activity is not None and activity.is_inactive(child.name_span))
             ):

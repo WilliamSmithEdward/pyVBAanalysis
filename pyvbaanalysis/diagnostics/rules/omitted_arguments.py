@@ -25,17 +25,21 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any
 
 from ...conditional import ConditionalActivityTracker
+from ...flow.procedure_labels import statement_label_declaration
 from ...js_compat import js_number, js_number_to_string
 from ...lexer.token_kinds import TokenKind, VbaToken
 from ...parser.nodes import (
     BodyNode,
     ConditionalDirectiveNode,
+    DoBlockNode,
+    ForBlockNode,
+    IfBlockNode,
     LeafStatementNode,
     ModuleNode,
     ParameterNode,
@@ -44,6 +48,7 @@ from ...parser.nodes import (
     Span,
     StatementNode,
     VariableGroupNode,
+    WhileBlockNode,
     is_leaf_statement,
     iter_body_nodes,
 )
@@ -68,7 +73,6 @@ from ..walker import (
     active_module_members,
     block_footer_line_span,
     block_header_line_span,
-    for_each_statement_with_headers,
     match_paren_from,
     raw_expression_tokens,
     statement_and_branch_spans,
@@ -199,15 +203,53 @@ def check_omitted_argument_reads(
             if first_named is None:
                 found: dict[str, int] = {}
                 first_named = found
+                saw_label = False
 
-                def record(node: LeafStatementNode) -> None:
-                    for tok in statement_tokens(source, node.span):
+                def record(span: Span, unsafe: bool) -> None:
+                    for tok in statement_tokens(source, span):
                         name = token_name(tok)
                         lowered = name.lower() if name else None
                         if lowered and lowered not in found:
-                            found[lowered] = node.span.start
+                            found[lowered] = -1 if unsafe else span.start
 
-                for_each_statement_with_headers(source, member.body, record, activity)
+                stack: list[
+                    tuple[Iterator[BodyNode], bool] | tuple[Span, Sequence[BodyNode], bool]
+                ] = [(iter(member.body), False)]
+                while stack:
+                    top = stack[-1]
+                    if len(top) == 3:
+                        header_span, branch_body, loop = top
+                        stack.pop()
+                        if activity is not None and activity.is_inactive(header_span):
+                            continue
+                        record(header_span, loop or saw_label)
+                        stack.append((iter(branch_body), loop))
+                        continue
+                    it, in_loop = top
+                    for node in it:
+                        if activity is not None and activity.is_inactive(node.span):
+                            continue
+                        if is_leaf_statement(node):
+                            if statement_label_declaration(source, node.span) is not None:
+                                saw_label = True
+                            record(node.span, in_loop or saw_label)
+                            continue
+                        if isinstance(node, VariableGroupNode):
+                            continue
+                        loop = in_loop or isinstance(
+                            node, (ForBlockNode, DoBlockNode, WhileBlockNode)
+                        )
+                        if isinstance(node, IfBlockNode):
+                            for branch in reversed(node.branches):
+                                stack.append((branch.header_span, branch.body, loop))
+                            break
+                        child = getattr(node, "body", None)
+                        if isinstance(child, list):
+                            record(block_header_line_span(source, node.span), loop or saw_label)
+                            stack.append((iter(child), loop))
+                            break
+                    else:
+                        stack.pop()
             return first_named.get(lower) == offset
 
         def visitor(stmt: LeafStatementNode) -> None:
@@ -765,7 +807,9 @@ class _CalleeReader:
                 and token_text(_at(toks, first - 2)) in ("ubound", "lbound")
                 and _raw(toks, first - 3) != "."
             )
-            if next_text == "(" or bound:
+            # `Alloc a()` passes the whole array, not an indexed element.
+            indexed = next_text == "(" and _raw(toks, last + 2) != ")"
+            if indexed or bound:
                 return _RaisingUse(
                     "unallocatedDynamicArrayAccess",
                     f"uses it in {_quote(self._operation_text(toks, _assignment_index(toks), span_start))}",

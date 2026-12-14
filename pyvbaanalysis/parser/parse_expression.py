@@ -575,12 +575,46 @@ class _ExpressionParser:
                 return None
             self._next()
             member = self._name_or_raw(member_token)
-            return MemberAccessExpr(
+            node = MemberAccessExpr(
                 span=Span(token.start, member_token.end),
                 object_=None,
                 member=member,
                 member_span=Span(member_token.start, member_token.end),
             )
+            # `.Mid$(s, 1)` inside a With block: same adjacent suffix as `VBA.Mid$`.
+            suffix = self._peek()
+            if (
+                suffix is not None
+                and suffix.kind is TokenKind.UNKNOWN
+                and suffix.raw_text in UNAMBIGUOUS_SUFFIXES
+                and suffix.start == member_token.end
+            ):
+                self._next()
+                node.type_suffix = suffix.raw_text
+                node.span = Span(node.span.start, suffix.end)
+            return node
+
+        # Leading-bang dictionary access inside a With block (`!FieldName` / `![First Name]`).
+        if token.kind is TokenKind.OPERATOR and token.raw_text == "!":
+            member_token = self._peek_at(1)
+            if (
+                member_token is not None
+                and (
+                    member_token.kind is TokenKind.IDENTIFIER
+                    or member_token.kind is TokenKind.BRACKETED_IDENTIFIER
+                )
+                and member_token.start == token.end
+            ):
+                self._next()  # consume !
+                self._next()  # consume member
+                member = self._name_or_raw(member_token)
+                return MemberAccessExpr(
+                    span=Span(token.start, member_token.end),
+                    object_=None,
+                    member=member,
+                    member_span=Span(member_token.start, member_token.end),
+                    access_kind=MemberAccessKind.BANG,
+                )
 
         # Literals.
         literal = self._literal_for(token)
@@ -597,6 +631,10 @@ class _ExpressionParser:
                 return self._parse_address_of(token)
             if word == "typeof":
                 return self._parse_type_of(token)
+            # Value-bearing keywords that stand bare (without `(`): `Me`, `Date`, `Date$`, `DoEvents`.
+            if word in ("me", "date", "doevents"):
+                self._next()
+                return self._identifier_expr(token)
             # `CLng(1)`, `Len("a")`: VBA's functions whose names the lexer reads
             # as keywords are calls, and the expression is still one (issue #1415).
             # So is a `$` form, `String$(1, "x")` (issue #1416).
@@ -702,7 +740,23 @@ class _ExpressionParser:
             self._diag(target_token if target_token is not None else keyword, "Expected a procedure name after 'AddressOf'.")
             return None
         self._next()
-        target = self._identifier_expr(target_token)
+        target: IdentifierExpr | MemberAccessExpr = self._identifier_expr(target_token)
+        # Qualified callback: `AddressOf Module1.MyCallback` or `AddressOf Project1.Module1.MyCallback`.
+        while True:
+            dot = self._peek()
+            if dot is None or dot.kind is not TokenKind.PUNCTUATION or dot.raw_text != ".":
+                break
+            self._next()
+            member_token = self._peek()
+            if member_token is None or not self._is_member_name(member_token):
+                break
+            self._next()
+            target = MemberAccessExpr(
+                span=Span(target.span.start, member_token.end),
+                object_=target,
+                member=self._name_or_raw(member_token),
+                member_span=Span(member_token.start, member_token.end),
+            )
         return AddressOfExpr(span=Span(keyword.start, target.span.end), target=target)
 
     def _parse_type_of(self, keyword: VbaToken) -> TypeOfIsExpr | None:
@@ -721,11 +775,24 @@ class _ExpressionParser:
         if type_token is None or not self._is_member_name(type_token):
             self._diag(type_token if type_token is not None else is_token, "Expected a type name after 'Is'.")
             return None
-        self._next()
-        type_name = self._name_or_raw(type_token)
+        # Qualified type names: `TypeOf obj Is Excel.Worksheet`.
+        end_token = self._next()
+        assert end_token is not None
+        type_name = self._name_or_raw(end_token)
+        while True:
+            dot = self._peek()
+            if dot is None or dot.kind is not TokenKind.PUNCTUATION or dot.raw_text != ".":
+                break
+            self._next()
+            part = self._peek()
+            if part is None or not self._is_member_name(part):
+                break
+            self._next()
+            type_name += f".{self._name_or_raw(part)}"
+            end_token = part
         return TypeOfIsExpr(
-            span=Span(keyword.start, type_token.end),
+            span=Span(keyword.start, end_token.end),
             operand=operand,
             type_name=type_name,
-            type_name_span=Span(type_token.start, type_token.end),
+            type_name_span=Span(type_token.start, end_token.end),
         )

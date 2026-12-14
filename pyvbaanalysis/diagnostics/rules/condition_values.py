@@ -93,20 +93,22 @@ def _check_procedure(
     arrays: set[str],
     variants: set[str],
 ) -> None:
-    shapes_at: list[Callable[[LeafStatementNode], Mapping[str, FixedArrayBound]]] = []
+    shapes_at: list[Callable[[BodyNode], Mapping[str, FixedArrayBound]]] = []
     # A Collection set here holds one, as an `As New` one always does (issue
     # #415, measured in Excel 16.0).
     held_at: list[Callable[[BodyNode], HeldObjects]] = []
 
-    def holds_one(stmt: LeafStatementNode, lower: str) -> bool:
+    def holds_one(state_node: BodyNode | None, lower: str) -> bool:
         if collections.get(lower) is True:
             return True
+        if state_node is None:
+            return False
         if not held_at:
             held_at.append(held_objects_at(source, member, symbols, activity))
-        held = held_at[0](stmt).classes.get(lower)
+        held = held_at[0](state_node).classes.get(lower)
         return held is not None and held.lower() == "collection"
 
-    def check(stmt: LeafStatementNode) -> None:
+    def check(stmt: LeafStatementNode, state_node: BodyNode | None) -> None:
         toks = statement_tokens_after_leading_label(source, stmt.span)
         for operand in condition_operands(toks):
             form = operand.form
@@ -122,7 +124,7 @@ def _check_procedure(
                         "has no value to work on. This is a VBE compile error: Argument not optional.",
                         at,
                     )
-                elif holds_one(stmt, lower):
+                elif holds_one(state_node, lower):
                     push(
                         "objectDefaultValue",
                         f"'{tok.raw_text}' is a Collection: its default member Item needs an index, so {where} "
@@ -145,10 +147,10 @@ def _check_procedure(
                         "Run-time error '13': Type mismatch.",
                         at,
                     )
-            elif lower in variants:
+            elif lower in variants and state_node is not None:
                 if not shapes_at:
                     shapes_at.append(known_array_shapes_at(source, symbols, member, activity, option_base))
-                shape = shapes_at[0](stmt).get(lower)
+                shape = shapes_at[0](state_node).get(lower)
                 if shape:
                     push(
                         "variantValueMisuse",
@@ -165,7 +167,10 @@ def _check_procedure(
         top = stack[-1]
         if isinstance(top, StatementNode):
             stack.pop()
-            check(top)
+            # Upstream passes `undefined` to `check(after, undefined)` whose default
+            # `stateNode = stmt` resolves `stateNode` to `after` (which falls back
+            # to whole-procedure array shapes in `known_array_shapes_at`).
+            check(top, top)
             continue
         node = next(top, None)
         if node is None:
@@ -174,7 +179,7 @@ def _check_procedure(
         if is_inactive_node(activity, node):
             continue
         if is_leaf_statement(node):
-            check(node)
+            check(node, node)
             continue
         body = getattr(node, "body", None)
         if not isinstance(body, list):
@@ -185,7 +190,7 @@ def _check_procedure(
         if header is None and opening is not None:
             header = StatementNode(span=opening, raw=source[opening.start : opening.end])
         if header is not None:
-            check(header)
+            check(header, node)
         if after is not None:
             stack.append(after)
         stack.append(iter(body))

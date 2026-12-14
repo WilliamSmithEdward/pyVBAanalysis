@@ -325,10 +325,14 @@ def _consume_callable_chain(tokens: list[VbaToken], start: int) -> int | None:
         t = tokens[i] if i < len(tokens) else None
         if t is None:
             return i
-        if t.raw_text == ".":
+        if t.raw_text in (".", "!"):
             if i + 1 >= len(tokens) or not token_name(tokens[i + 1]):
                 return i
             i += 2
+            continue
+        # Adjacent type-declaration suffix on a callee: `Call Foo$(1)`, `Call M2.Foo$(1)`.
+        if t.start == tokens[i - 1].end and t.raw_text in ("$", "%", "&", "!", "#", "@", "^"):
+            i += 1
             continue
         if t.raw_text == "(":
             close = match_paren_from(tokens, i)

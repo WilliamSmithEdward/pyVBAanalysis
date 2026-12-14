@@ -44,6 +44,7 @@ from ..walker import (
     block_header_line_span,
     for_each_statement,
     is_inactive_node,
+    match_paren_from,
     statement_tokens_after_leading_label,
     token_name,
     token_text,
@@ -113,7 +114,7 @@ def _check_procedure(
     }
     if not dynamic and not variants:
         return
-    shapes_at: list[Callable[[LeafStatementNode], Mapping[str, FixedArrayBound]]] = []
+    shapes_at: list[Callable[[BodyNode], Mapping[str, FixedArrayBound]]] = []
 
     # A Variant locks only while it holds an array with an element to step through.
     def holds_elements(node: BodyNode, lower: str) -> bool:
@@ -121,7 +122,7 @@ def _check_procedure(
             return True
         if not shapes_at:
             shapes_at.append(known_array_shapes_at(source, symbols, member, activity, option_base))
-        shape = shapes_at[0](node).get(lower)  # type: ignore[arg-type]
+        shape = shapes_at[0](node).get(lower)
         return shape is not None and len(shape.dims) > 0 and all(dim.upper >= dim.lower for dim in shape.dims)
 
     # Upstream recurses into each block's body; the bodies are frames on a stack
@@ -152,7 +153,7 @@ def _check_procedure(
                     and lower in dynamic
                     and len(header) > 2
                     and header[2].raw_text == "("
-                    and header[-1].raw_text == ")"
+                    and match_paren_from(header, 2) == len(header) - 1
                 ):
                     _report_unlocks(source, child, lower, False, "the With on its element", activity, push)
             stack.append(iter(child))
@@ -183,8 +184,14 @@ def _every_time(
         toks = statement_tokens_after_leading_label(source, node.span)
         if token_text(_at(toks, 0)) in _LEAVING_HEADS:
             return out
-        if not (isinstance(node, StatementNode) and node.single_line_if_branches):
-            out.append((node, toks))
+        if isinstance(node, StatementNode) and node.single_line_if_branches:
+            if any(
+                token_text(_at(statement_tokens_after_leading_label(source, branch), 0)) in _LEAVING_HEADS
+                for branch in node.single_line_if_branches
+            ):
+                return out
+            continue
+        out.append((node, toks))
     return out
 
 
@@ -256,7 +263,7 @@ def _check_element_pass(
                 and _lower_name(_at(other, 0)) == lower
                 and len(other) > 1
                 and other[1].raw_text == "("
-                and other[-1].raw_text == ")"
+                and match_paren_from(other, 1) == len(other) - 1
                 and j < len(callee.params)
                 and not callee.params[j].by_val
                 and not callee.params[j].is_array

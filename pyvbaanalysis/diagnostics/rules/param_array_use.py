@@ -141,14 +141,14 @@ def check_param_array_use(
 
                 if head == "redim":
                     target = 2 if token_text(_at(toks, 1)) == "preserve" else 1
-                    target_tok = _at(toks, target)
-                    if target_tok is not None and named(target_tok):
-                        push(
-                            "invalidParamArrayUse",
-                            f"ParamArray '{target_tok.raw_text}' holds what the call passes, and ReDim cannot "
-                            "size it. This is a VBE compile error: Invalid ParamArray use.",
-                            at(span, target_tok),
-                        )
+                    for group in split_top_level_token_groups(toks, target, ",", len(toks)):
+                        if group and named(group[0]):
+                            push(
+                                "invalidParamArrayUse",
+                                f"ParamArray '{group[0].raw_text}' holds what the call passes, and ReDim cannot "
+                                "size it. This is a VBE compile error: Invalid ParamArray use.",
+                                at(span, group[0]),
+                            )
                     continue
                 if head == "erase":
                     for group in split_top_level_token_groups(toks, 1, ",", len(toks)):

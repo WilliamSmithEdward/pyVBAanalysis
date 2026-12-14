@@ -111,15 +111,26 @@ def numeric_string_verdict(text: str) -> NumericStringVerdict:
     body = trimmed
     negative = False
     exact = True
+    saw_sign = False
+    saw_parens = False
     for _pass in range(6):
         before = body
         if body.startswith("(") and body.endswith(")"):
+            if saw_parens or saw_sign:
+                return _INVALID
+            saw_parens = True
             body = _strip_blank_edges(body[1:-1])
             negative = not negative
         elif body[:1] in ("+", "-"):
+            if saw_sign or saw_parens:
+                return _INVALID
+            saw_sign = True
             negative = (not negative) if body[0] == "-" else negative
             body = _strip_blank_edges(body[1:])
         elif body[-1:] in ("+", "-"):
+            if saw_sign or saw_parens:
+                return _INVALID
+            saw_sign = True
             negative = (not negative) if body[-1] == "-" else negative
             body = _strip_blank_edges(body[:-1])
         else:
@@ -261,6 +272,8 @@ def is_invalid_date_string(text: str) -> bool:
         return True
     if not is_invalid_numeric_string(trimmed):
         return False
+    if is_invalid_time_string(trimmed):
+        return True
     # A year first, then a month and a day in either order, that names no
     # day: "2020-02-30" (issue #239, measured in Excel 16.0).
     iso = _ISO_DATE_RE.fullmatch(trimmed)

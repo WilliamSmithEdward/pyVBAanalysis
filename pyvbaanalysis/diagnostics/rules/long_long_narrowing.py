@@ -115,9 +115,12 @@ def _check_procedure(
     source_names = source_name_scope_for(symbols, member, project_visible_symbols)
     proc_sym = procedure_symbol_for(symbols, member)
     arrays = {
-        child.name.lower()
-        for child in ((proc_sym.children if proc_sym is not None else None) or [])
-        if child.is_array
+        *(child.name.lower() for child in (symbols.root.children or []) if child.is_array),
+        *(
+            child.name.lower()
+            for child in ((proc_sym.children if proc_sym is not None else None) or [])
+            if child.is_array
+        ),
     }
 
     def wide(toks: Sequence[VbaToken]) -> bool:
@@ -131,13 +134,21 @@ def _check_procedure(
             # A caller's shadowing lookup may itself recurse.
             return False
 
+    reported: set[tuple[int, int]] = set()
+
     def report(toks: Sequence[VbaToken], base: int, where: str) -> None:
         value = [tok for tok in toks if tok.kind is not TokenKind.COMMENT]
+        start = base + value[0].start
+        end = base + value[-1].end
+        key = (start, end)
+        if key in reported:
+            return
+        reported.add(key)
         push(
             "longLongNarrowing",
             f"{' '.join(tok.raw_text for tok in value)} is a LongLong in 64-bit VBA, and {where} takes "
             "no LongLong without a conversion such as CLng. This is a VBE compile error: Type mismatch.",
-            Span(base + value[0].start, base + value[-1].end),
+            Span(start, end),
         )
 
     def check_span(span: Span) -> None:
@@ -263,7 +274,9 @@ def _check_procedure(
         ):
             continue
         header = block_header_line_span(source, node.span)
-        toks = statement_tokens(source, header)
+        raw_toks = statement_tokens(source, header)
+        colon_at = _find(raw_toks, lambda tok: tok.kind is TokenKind.COLON)
+        toks = raw_toks[:colon_at] if colon_at >= 0 else raw_toks
         eq = _find(toks, lambda tok: tok.raw_text == "=")
         to = _find(toks, lambda tok: token_text(tok) == "to")
         step = _find(toks, lambda tok: token_text(tok) == "step")

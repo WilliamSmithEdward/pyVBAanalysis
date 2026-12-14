@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from typing import NamedTuple
 
@@ -49,12 +49,12 @@ from ...lexer.token_kinds import TokenKind, VbaToken
 from ...parser.nodes import (
     BodyNode,
     ForBlockNode,
+    IfBlockNode,
     LeafStatementNode,
     ProcedureNode,
     ProcKind,
     Span,
     StatementNode,
-    iter_body_nodes,
 )
 from ...symbols.symbol_model import ModuleSymbols, VbaProjectClassMember, VbaProjectClassMembers
 from ...types.type_inference import (
@@ -256,7 +256,7 @@ def check_object_default_values(
                 None if lower == proc_lower or lower in arrays else class_for_type(env.get(lower))
             )
 
-        _check_for_each_enumerators(proc.body, class_of, enumerator_for, push)
+        _check_for_each_enumerators(proc.body, class_of, enumerator_for, activity, push)
         # An Object holding a Collection, `Set x = New Collection` with x As
         # Object, is late bound: its value read raises 450 when it runs, and
         # a Let to it 438 (issue #415, measured in Excel 16.0).
@@ -787,7 +787,7 @@ def _no_default_reads(
         out.append(toks[1])
     for i in range(len(toks)):
         name = token_name(toks[i])
-        if not name or not judged(name.lower()) or _raw(toks, i - 1) == ".":
+        if not name or not judged(name.lower()) or _raw(toks, i - 1) in (".", "!"):
             continue
         close = (
             match_paren_from(toks, i + 1) if include_indexed and _raw(toks, i + 1) == "(" else -1
@@ -1269,7 +1269,7 @@ def _indexed_without_default(
         lower = name.lower() if name is not None else None
         cls = (
             class_of(lower)
-            if lower and toks[i + 1].raw_text == "(" and _raw(toks, i - 1) != "."
+            if lower and toks[i + 1].raw_text == "(" and _raw(toks, i - 1) not in (".", "!")
             else None
         )
         if cls is not None and not has_default(cls):
@@ -1301,39 +1301,54 @@ def _check_for_each_enumerators(
     body: Sequence[BodyNode],
     class_of: Callable[[str], VbaProjectClassMembers | None],
     enumerator_for: Callable[[VbaProjectClassMembers], VbaProjectClassMember | None],
+    activity: ConditionalActivityTracker | None,
     push: PushFn,
 ) -> None:
     """`For Each v In c` over a class: the -4 member it needs, and what that returns.
 
     Upstream recurses per block body; this walks the same nodes in the same
     order on an explicit stack."""
-    for node in iter_body_nodes(body):
-        if (
-            not isinstance(node, ForBlockNode)
-            or not node.each
-            or node.source_expression_span is None
-        ):
+    stack: list[Iterator[BodyNode]] = [iter(body)]
+    while stack:
+        node = next(stack[-1], None)
+        if node is None:
+            stack.pop()
             continue
-        over = js_trim(node.source_expression or "")
-        cls = class_of(over.lower()) if _is_simple_name(over) else None
-        enumerator = enumerator_for(cls) if cls is not None else None
-        returns = normalize_type(enumerator.returns if enumerator is not None else None)
-        if cls is not None and enumerator is None:
-            push(
-                "objectDefaultValue",
-                f"'{over}' is {_article(cls.name)} {cls.name}, which has no member marked VB_UserMemId = -4 for "
-                f"For Each to ask for its elements. This will raise Run-time error '438': Object doesn't support "
-                f"this property or method.",
-                node.source_expression_span,
-            )
-        elif cls is not None and enumerator is not None and returns == "collection":
-            push(
-                "objectDefaultValue",
-                f"'{over}' is {_article(cls.name)} {cls.name}, whose enumerator {enumerator.name} returns a "
-                f"Collection, not the enumerator object For Each needs. This will raise Run-time error '451': "
-                f"Property let procedure not defined and property get procedure did not return an object.",
-                node.source_expression_span,
-            )
+        if activity is not None and activity.is_inactive(node.span):
+            continue
+        if (
+            isinstance(node, ForBlockNode)
+            and node.each
+            and node.source_expression_span is not None
+        ):
+            over = js_trim(node.source_expression or "")
+            cls = class_of(over.lower()) if _is_simple_name(over) else None
+            enumerator = enumerator_for(cls) if cls is not None else None
+            returns = normalize_type(enumerator.returns if enumerator is not None else None)
+            if cls is not None and enumerator is None:
+                push(
+                    "objectDefaultValue",
+                    f"'{over}' is {_article(cls.name)} {cls.name}, which has no member marked VB_UserMemId = -4 for "
+                    f"For Each to ask for its elements. This will raise Run-time error '438': Object doesn't support "
+                    f"this property or method.",
+                    node.source_expression_span,
+                )
+            elif cls is not None and enumerator is not None and returns == "collection":
+                push(
+                    "objectDefaultValue",
+                    f"'{over}' is {_article(cls.name)} {cls.name}, whose enumerator {enumerator.name} returns a "
+                    f"Collection, not the enumerator object For Each needs. This will raise Run-time error '451': "
+                    f"Property let procedure not defined and property get procedure did not return an object.",
+                    node.source_expression_span,
+                )
+        if isinstance(node, IfBlockNode):
+            for branch in reversed(node.branches):
+                if activity is None or not activity.is_inactive(branch.header_span):
+                    stack.append(iter(branch.body))
+        else:
+            child_body = getattr(node, "body", None)
+            if isinstance(child_body, list):
+                stack.append(iter(child_body))
 
 
 _VOWEL_START_RE = re.compile(r"[aeiou]", re.IGNORECASE | re.ASCII)

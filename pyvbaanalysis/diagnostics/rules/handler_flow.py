@@ -57,6 +57,7 @@ from ...parser.nodes import (
     ModuleNode,
     ProcedureNode,
     ProcKind,
+    SelectBlockNode,
     Span,
     StatementNode,
     VariableGroupNode,
@@ -240,18 +241,28 @@ def _check_fall_through_into_targets(
         if not falls_in:
             continue
         body = _label_body(entries, i)
+
+        def may_branch_or_leave(one: _TopLevelEntry) -> bool:
+            return (
+                one.leaf is None
+                or (
+                    isinstance(one.leaf, StatementNode)
+                    and one.leaf.single_line_if_branches is not None
+                )
+                or _leaves_unconditionally(source, one.leaf)
+            )
+
         handler = next((label for label in entry.labels if label.key in handler_labels), None)
         if handler is not None:
-            reraise = _first_index(
+            reraise_idx = _first_index(
                 body, lambda one: one.leaf is not None and _reraises_pending_error(source, one.leaf)
             )
-            exits_first = _first_index(
-                body,
-                lambda one: one.leaf is not None
-                and _leaves_unconditionally(source, one.leaf)
-                and not _reraises_pending_error(source, one.leaf),
+            guarded_before = reraise_idx >= 0 and any(
+                may_branch_or_leave(one)
+                and not (one.leaf is not None and _reraises_pending_error(source, one.leaf))
+                for one in body[:reraise_idx]
             )
-            if reraise >= 0 and (exits_first < 0 or reraise < exits_first):
+            if reraise_idx >= 0 and not guarded_before:
                 push(
                     "handlerFallThrough",
                     f"Execution falls into error handler '{handler.text}' with no error "
@@ -262,16 +273,16 @@ def _check_fall_through_into_targets(
                 )
         target = next((label for label in entry.labels if label.key in gosub_labels), None)
         if target is not None:
-            returns = _first_index(
+            returns_idx = _first_index(
                 body,
                 lambda one: one.leaf is not None
                 and token_text(_at(statement_tokens_after_leading_label(source, one.leaf.span), 0))
                 == "return",
             )
-            exits_first = _first_index(
-                body, lambda one: one.leaf is not None and _leaves_unconditionally(source, one.leaf)
+            guarded_before = returns_idx >= 0 and any(
+                may_branch_or_leave(one) for one in body[:returns_idx]
             )
-            if returns >= 0 and returns == exits_first:
+            if returns_idx >= 0 and not guarded_before:
                 push(
                     "returnWithoutGosub",
                     f"Execution falls into GoSub target '{target.text}' from the "
@@ -519,6 +530,13 @@ def _check_recursive_property(
     leaves: list[_OnceLeaf] = []
     for entry in entries:
         if entry.leaf is not None:
+            if (
+                isinstance(entry.leaf, StatementNode)
+                and entry.leaf.single_line_if_branches is not None
+            ):
+                break
+            if _leaves_unconditionally(source, entry.leaf):
+                break
             leaves.append(_OnceLeaf(entry.leaf, False))
             continue
         if isinstance(entry.node, WithBlockNode):
@@ -526,13 +544,26 @@ def _check_recursive_property(
                 source, block_header_line_span(source, entry.node.span)
             )
             if len(header) == 2 and token_text(header[1]) in selves:
+                exited = False
                 for child in entry.node.body:
-                    if is_leaf_statement(child) and not (
-                        # A JS array is truthy even when empty.
+                    if not is_leaf_statement(child):
+                        if isinstance(child, (IfBlockNode, SelectBlockNode)):
+                            exited = True
+                            break
+                        continue
+                    if (
                         isinstance(child, StatementNode)
                         and child.single_line_if_branches is not None
-                    ):
-                        leaves.append(_OnceLeaf(child, True))
+                    ) or _leaves_unconditionally(source, child):
+                        exited = True
+                        break
+                    leaves.append(_OnceLeaf(child, True))
+                if exited:
+                    break
+            continue
+        if isinstance(entry.node, (IfBlockNode, SelectBlockNode)):
+            # A conditional guard above a recursive call can terminate the recursion.
+            break
     for once in leaves:
         leaf = once.leaf
         own = statement_tokens_after_leading_label(source, leaf.span)
@@ -723,8 +754,11 @@ def _first_unconditional_call(
     own_class: str | None = None,
 ) -> _FirstCall | None:
     selves = {"me"}
+    shadowed = {p.name.lower() for p in proc.params}
     for entry in _top_level_entries(source, proc.body, activity):
         if isinstance(entry.node, VariableGroupNode):
+            for decl in entry.node.declarations:
+                shadowed.add(decl.name.lower())
             continue
         if entry.leaf is None:
             # A block may leave inside.
@@ -737,7 +771,7 @@ def _first_unconditional_call(
         if token_text(_at(toks, 0)) == "if":
             continue  # a single-line If runs its call on some paths only
         _note_self_alias(toks, selves, own_class)
-        call = _procedure_call_in(toks, procedures, selves)
+        call = _procedure_call_in(toks, procedures, selves, shadowed)
         if call is not None:
             return _FirstCall(call.callee, _absolute_range(entry.leaf.span, call.first, call.last))
     return None
@@ -751,6 +785,7 @@ def _procedure_call_in(
     toks: Sequence[VbaToken],
     procedures: Mapping[str, ProcedureNode],
     selves: AbstractSet[str] = frozenset({"me"}),
+    shadowed: AbstractSet[str] = frozenset(),
 ) -> _ProcedureCall | None:
     """The first call a statement makes to a Sub or Function of the module: a call
     statement (`S`, `S 1`, `Call S(1)`), or a Function with its parentheses in an
@@ -794,7 +829,7 @@ def _procedure_call_in(
     head = 1 if token_text(_at(toks, 0)) == "call" else 0
     head_token_name = token_name(_at(toks, head))
     head_name = head_token_name.lower() if head_token_name is not None else None
-    head_proc = procedures.get(head_name) if head_name else None
+    head_proc = procedures.get(head_name) if head_name and head_name not in shadowed else None
     assigns = any(tok.raw_text == "=" for tok in toks) and head == 0
     if (
         head_proc is not None
@@ -824,9 +859,10 @@ def _procedure_call_in(
     for i in range(1, len(toks) - 1):
         name = token_name(toks[i])
         lower = name.lower() if name is not None else None
-        callee = procedures.get(lower) if lower else None
+        callee = procedures.get(lower) if lower and lower not in shadowed else None
         if (
             callee is None
+            or callee.proc_kind is not ProcKind.FUNCTION
             or lower is None
             or toks[i + 1].raw_text != "("
             or toks[i - 1].raw_text == "."

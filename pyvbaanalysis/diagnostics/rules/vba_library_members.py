@@ -76,7 +76,7 @@ def check_vba_library_members(
                 for i in range(len(toks) - 2):
                     if (
                         token_text(toks[i]) != "vba"
-                        or (i >= 1 and toks[i - 1].raw_text == ".")
+                        or (i >= 1 and toks[i - 1].raw_text in (".", "!"))
                         or toks[i + 1].raw_text != "."
                     ):
                         continue
@@ -138,7 +138,7 @@ def _check_excel_library_names(
                     before = _token_at(toks, i - 1)
                     if (
                         token_text(toks[i]) != "excel"
-                        or (before is not None and before.raw_text == ".")
+                        or (before is not None and before.raw_text in (".", "!"))
                         or toks[i + 1].raw_text != "."
                         or token_text(before) in ("as", "new")
                     ):

@@ -210,18 +210,18 @@ def loop_counters_at(
             found = None
         if found is not None:
             spec, counted_body = found
+            leaves: list[LeafStatementNode] = []
+            runs_to_end = _every_pass_leaves(source, counted_body, activity, leaves)
             counter = LoopCounter(
                 name=spec.name,
                 first=spec.first,
-                last=spec.last,
+                last=spec.last if runs_to_end else None,
                 step=spec.step,
                 loop=spec.loop,
                 loop_node=node,
-                up_to=spec.up_to,
+                up_to=spec.up_to if runs_to_end else None,
             )
             counters: CountersAt = {counter.name.lower(): counter}
-            leaves: list[LeafStatementNode] = []
-            _every_pass_leaves(source, counted_body, activity, leaves)
             for leaf in leaves:
                 out.set(leaf, counters)
         stack.append(
@@ -319,7 +319,12 @@ def _stepped_counter(
     lower = tested.lower()
     assigned = (
         bare_assignment_target(source, before.span)
-        if before is not None and is_leaf_statement(before)
+        if (
+            before is not None
+            and is_leaf_statement(before)
+            and not before.single_line_if_tail
+            and not (isinstance(before, StatementNode) and before.single_line_if_branches)
+        )
         else None
     )
     init_name: str
@@ -355,6 +360,8 @@ def _stepped_counter(
     if (
         increment is None
         or not is_leaf_statement(increment)
+        or increment.single_line_if_tail
+        or (isinstance(increment, StatementNode) and increment.single_line_if_branches)
         or not _is_increment_of(source, increment.span, lower)
     ):
         return None

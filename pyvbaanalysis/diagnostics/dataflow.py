@@ -922,6 +922,14 @@ def _walk_entering_blocks(
             # A single-line If runs its statements on some passes only.
             if _is_conditional_leaf(node):
                 state.forget(loop_touched)
+            # `If cond Then a: b`: the tail statement `b` is conditional too, so
+            # it must not mutate the outer state unconditionally.
+            if is_leaf_statement(node) and node.single_line_if_tail:
+                before_tail = state.snapshot()
+                visit(node)
+                state.restore(before_tail)
+                state.forget(set(state.touches(node)))
+                continue
             visit(node)
             continue
         touched = _block_touches(source, node, is_inactive, state.touches)
@@ -1096,8 +1104,11 @@ def tracked_locals_named_whole(
             if keeps(enclosing, index, named):
                 continue
         if prev == "(":
+            before_callee = _at(toks, i - 3)
             callee = token_name(_at(toks, i - 2))
-            if (callee.lower() if callee else "") in read_only_intrinsics:
+            if (before_callee is None or before_callee.raw_text != ".") and (
+                callee.lower() if callee else ""
+            ) in read_only_intrinsics:
                 continue
         # `SetN (n)` and `F a, (n)`: parentheses of their own pass a copy (XLIDE
         # issue #449, measured in Excel 16.0).

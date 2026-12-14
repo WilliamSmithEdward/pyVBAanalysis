@@ -1,6 +1,6 @@
 # Diagnostic catalogue
 
-The diagnostic codes pyVBAanalysis can emit, generated from the rule metadata (`tools/generate_diagnostics_catalogue.py`). This table lists the 227 rule-metadata codes across 6 categories. A further 3 structural block-balance codes (`mismatched-end-keyword`, `missing-block-closer`, `unmatched-block-closer`) are emitted by the parser pass and are not in the metadata table, for a full set of 230 codes.
+The diagnostic codes pyVBAanalysis can emit, generated from the rule metadata (`tools/generate_diagnostics_catalogue.py`). This table lists the 229 rule-metadata codes across 6 categories. A further 3 structural block-balance codes (`mismatched-end-keyword`, `missing-block-closer`, `unmatched-block-closer`) are emitted by the parser pass and are not in the metadata table, for a full set of 232 codes.
 
 Each code is reported only when it is provably correct; anything unknown or ambiguous stays quiet (the no-false-positive discipline). The **kind** column says what a code means: a *compile error* is rejected by the VBE compiler, a *runtime error* is a deterministic Run-time error, a *runtime risk* is a likely fault, and *style* is advisory.
 
@@ -204,7 +204,7 @@ Override a code's severity with `AnalyzeModuleOptions.severity_overrides` (or th
 | `with-scalar-target` | With on a scalar | error | compile error | MS-VBAL 5.4.2.21 With; VBE "With object must be user-defined type, Object, or Variant" (issue #213, Excel 16.0) |
 | `wrong-number-of-dimensions` | Subscript count differs from the array's dimensions | error | compile error | VBE "Wrong number of dimensions" (issue #248, Excel 16.0) |
 
-## Style (13)
+## Style (15)
 
 | Code | Title | Default | Kind | Spec reference |
 | --- | --- | --- | --- | --- |
@@ -215,8 +215,10 @@ Override a code's severity with `AnalyzeModuleOptions.severity_overrides` (or th
 | `doc-returns-unexpected` | Doc comment describes a return value the declaration does not have | warning | style-policy | Doc comment syntax |
 | `doc-tag-duplicate` | Doc comment repeats a tag | warning | style-policy | Doc comment syntax |
 | `doc-tag-unclosed` | Doc comment tag is not closed | warning | style-policy | Doc comment syntax |
+| `empty-string-literal` | Empty string literal allocates a BSTR; use vbNullString | information | style-policy | MS-VBAL 3.3.4 (String literals) plus style policy |
 | `option-explicit-missing` | Option Explicit is not specified | warning | style-policy | MS-VBAL 5.2.4.1.1 |
 | `unreachable-code` | Code is never reached | information | style-policy | MS-VBAL 5.4.1.3 (Exit), 5.4.1.4 (GoTo), 5.4.4 (Resume) plus dead-code policy |
+| `unused-label` | Line label is never used | information | style-policy | MS-VBAL 5.4.1.1 (line labels) plus dead-code policy |
 | `unused-procedure` | Private procedure is never called | information | style-policy | MS-VBAL 5.3.1.1 (Private procedure visibility) plus dead-code policy |
 | `unused-variable` | Variable or constant is never used | information | style-policy | MS-VBAL 5.2.3 / 5.4.3.1 (declaration scope) plus dead-code policy |
 | `variable-never-read` | Variable is assigned but never read | information | style-policy | MS-VBAL 5.4.3 (assignment) plus dead-code policy |

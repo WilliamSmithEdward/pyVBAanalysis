@@ -227,10 +227,22 @@ def check_module_member_forms(
                     if why:
                         push("assignmentToProcedureName", why, where)
                     return
+                if _raw_at(toks, first + 3) == "(":
+                    depth = 1
+                    k = first + 4
+                    while k < len(toks) and depth > 0:
+                        if toks[k].raw_text == "(":
+                            depth += 1
+                        elif toks[k].raw_text == ")":
+                            depth -= 1
+                        k += 1
+                    after_close = _raw_at(toks, k) if depth == 0 else None
+                else:
+                    after_close = _raw_at(toks, first + 3)
                 statement_call = (
                     assign_at < 0
-                    and _raw_at(toks, first + 3) != "."
-                    and _raw_at(toks, first + 3) != "!"
+                    and after_close != "."
+                    and after_close != "!"
                 )
                 if (
                     statement_call
@@ -295,6 +307,7 @@ def check_module_member_forms(
                 not bare
                 or first_tok is None
                 or _raw_at(toks, first + 1) == "."
+                or _raw_at(toks, first + 1) == "!"
                 or _raw_at(toks, first + 1) == "("
             ):
                 return

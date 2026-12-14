@@ -199,6 +199,8 @@ class MemberCompletionEntry:
     attributes: Sequence[VbaSymbolAttribute] | None = None
     # Marked hidden in the type library: resolved, but never offered.
     hidden: bool | None = None
+    # Finer declaration kind for project constants and enums.
+    symbol_kind: str | None = None
 
 
 # Upstream's name for one resolved member.
@@ -279,6 +281,7 @@ class _SetAssignment:
 @dataclass(frozen=True, slots=True)
 class _DeclaredBinding:
     as_type: str | None
+    is_array: bool = False
 
 
 def _word(token: VbaToken) -> str:
@@ -662,12 +665,40 @@ def _receiver_type_from_tokens(
 ) -> str | None:
     """Walk the receiver chain ending at the dot ``tokens[dot_index]`` and resolve
     it to a qualified host/project type, threading return types through each hop."""
+    # `Then .Foo`, `Else .Foo`, `Call .Foo`: these keywords always precede a
+    # With dot; resolving them as identifier roots scans all preceding statements.
+    before = _at(tokens, dot_index - 1)
+    before_prev = _at(tokens, dot_index - 2)
+    leading = (
+        before is not None
+        and before.kind is TokenKind.KEYWORD
+        and before.raw_text.lower() in ("then", "else", "call")
+        and (before_prev is None or before_prev.raw_text != ".")
+    )
+    # Inside a With block, `Workbooks.Open .Value`, `MsgBox .Address`, or
+    # `Debug.Assert .Count` has horizontal whitespace (no `_` continuation)
+    # before `.`: the dot opens an implicit-With argument, not a member of the callee.
+    gap_before_dot = source[before.end : tokens[dot_index].start] if before is not None else ""
+    before_is_call_tail = before is not None and (
+        not precedes_leading_member_dot(before)
+        or (before.kind is TokenKind.KEYWORD and before_prev is not None and before_prev.raw_text == ".")
+    )
+    spaced_with_arg = before_is_call_tail and len(gap_before_dot) > 0 and "_" not in gap_before_dot
+    if spaced_with_arg:
+        active_with = _with_receiver_type_at(source, tokens[dot_index].end, ctx)
+        if active_with:
+            return active_with
     # A dot whose chain is the previous dot's plus one member takes that dot's
     # chain and adds the member, instead of walking the whole chain back again
     # (XLIDE issue #135: a 4,000-member chain took 2.4 s, each dot re-walking it).
-    chain = _chain_extended_from_previous_dot(tokens, dot_index, ctx)
-    if chain is None:
-        chain = _collect_receiver_chain_with_start(tokens, dot_index - 1)
+    chain = (
+        None
+        if leading
+        else (
+            _chain_extended_from_previous_dot(tokens, dot_index, ctx)
+            or _collect_receiver_chain_with_start(tokens, dot_index - 1)
+        )
+    )
     if chain is not None and ctx.receiver_chain_cache is not None:
         ctx.receiver_chain_cache[tokens[dot_index].start] = chain
     # The chain's root resolves the same at every dot of one statement, so the
@@ -807,14 +838,29 @@ def _receiver_type_from_chain(
                 break
     if resume_at == 0:
         root = chain[0]
-        root_type = _resolve_root(root.name, source, offset, ctx)
-        if not root_type:
+        declared = (
+            None
+            if root.name.lower() == "me"
+            else _find_declared_binding(source, offset, root.name, ctx)
+        )
+        if declared is not None and declared.is_array:
+            # An unindexed array (`wbs.`) has no members; an indexed array (`wbs(1).`)
+            # consumes the subscript to yield the element type without double-indexing
+            # through the element type's default member (e.g. Workbooks.Item).
+            current_type = _resolve_root(root.name, source, offset, ctx) if root.has_arguments else None
             if cache is not None:
-                cache[(base, 1)] = None
-            return None
-        current_type = _apply_default_member_return_type(root_type, root.has_arguments, ctx)
-        if cache is not None:
-            cache[(base, 1)] = current_type
+                cache[(base, 1)] = current_type
+            if not current_type:
+                return None
+        else:
+            root_type = _resolve_root(root.name, source, offset, ctx)
+            if not root_type:
+                if cache is not None:
+                    cache[(base, 1)] = None
+                return None
+            current_type = _apply_default_member_return_type(root_type, root.has_arguments, ctx)
+            if cache is not None:
+                cache[(base, 1)] = current_type
         resume_at = 1
     s = resume_at
     while s < len(chain) and current_type:
@@ -1565,6 +1611,7 @@ def _project_member_entries(
             let_param_count=_let_params_of(m),
             known_value=m.known_value,
             attributes=m.attributes,
+            symbol_kind=m.symbol_kind,
         )
         for m in project_type.members
     ]
@@ -2044,11 +2091,24 @@ def _project_key_for_type_name(
 ) -> str | None:
     if not type_name:
         return None
+    surfaces = _project_class_members_by_name(ctx)
     simple = _simple_type_name(type_name)
     key = simple.lower() if simple else None
     if not key:
+        # Module-qualified UDT: `Dim pt As ModTypes.TPoint`.
+        names = declared_type_names(type_name)
+        if names and len(names) == 2:
+            mod_surface = surfaces.get(names[0].lower())
+            type_surface = surfaces.get(names[1].lower())
+            if (
+                mod_surface is not None
+                and mod_surface.kind == "standardModule"
+                and type_surface is not None
+                and type_surface.kind == "userType"
+            ):
+                return names[1].lower()
         return None
-    project_type = _project_class_members_by_name(ctx).get(key)
+    project_type = surfaces.get(key)
     # A standard module is not a type anything is declared against, and an Enum is
     # a VALUE type: `Dim c As Corner` is a Long, not an object. Both are member
     # surfaces so `Module.Member` and `Corner.TopLeft` resolve, but neither may
@@ -2285,7 +2345,7 @@ def _find_declared_binding(
     if enclosing is not None:
         for param in enclosing.params:
             if param.name.lower() == lower:
-                return _DeclaredBinding(as_type=param.as_type)
+                return _DeclaredBinding(as_type=param.as_type, is_array=bool(param.is_array))
         local = _body_bindings(enclosing).get(lower)
         if local is not None:
             return local
@@ -2310,7 +2370,7 @@ def _exported_module_binding(ctx: MemberCompletionContext, lower: str) -> _Decla
     if readable is None:
         return _DeclaredBinding(as_type=None)
     if readable.as_type:
-        return _DeclaredBinding(as_type=readable.as_type)
+        return _DeclaredBinding(as_type=readable.as_type, is_array=bool(readable.is_array))
     surface = _project_class_members_by_name(ctx).get(readable.module_name.lower())
     member = _project_member_by_name(surface, readable.name)
     return _DeclaredBinding(as_type=member.returns if member else None)
@@ -2380,7 +2440,10 @@ def _collect_body_bindings(body: Sequence[BodyNode], out: dict[str, _DeclaredBin
 
 def _add_group_bindings(group: VariableGroupNode, out: dict[str, _DeclaredBinding]) -> None:
     for decl in group.declarations:
-        out.setdefault(decl.name.lower(), _DeclaredBinding(as_type=decl.as_type))
+        out.setdefault(
+            decl.name.lower(),
+            _DeclaredBinding(as_type=decl.as_type, is_array=bool(decl.is_array)),
+        )
 
 
 # -- AST helpers -----------------------------------------------------------

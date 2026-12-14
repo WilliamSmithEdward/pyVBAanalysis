@@ -315,6 +315,7 @@ def formula_string_problem(target: _OwnedMember, value_tokens: Sequence[VbaToken
         return None
     depth = 0
     in_string = False
+    in_single_quote = False
     why: str | None = None
     i = 1
     while i < len(text) and why is None:
@@ -326,8 +327,17 @@ def formula_string_problem(target: _OwnedMember, value_tokens: Sequence[VbaToken
                 in_string = False
             i += 1
             continue
+        if in_single_quote:
+            if ch == "'" and i + 1 < len(text) and text[i + 1] == "'":
+                i += 1
+            elif ch == "'":
+                in_single_quote = False
+            i += 1
+            continue
         if ch == '"':
             in_string = True
+        elif ch == "'":
+            in_single_quote = True
         elif ch == "(":
             depth += 1
         elif ch == ")":

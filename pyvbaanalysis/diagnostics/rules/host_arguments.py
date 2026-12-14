@@ -2444,6 +2444,25 @@ def _check_sheet_name_assignment(
     eq = _index_of_equals(toks)
     if eq < 2 or eq == n - 1 or token_text(toks[eq - 1]) != "name" or toks[eq - 2].raw_text != ".":
         return
+    # Only assignments (`Worksheets(1).Name = ""`, `Let ws.Name = ""`), not
+    # comparisons in calls/Print (`Debug.Print Worksheets(1).Name = ""`, `MsgBox ActiveSheet.Name = "History"`).
+    lhs = 1 if token_text(toks[0]) == "let" else 0
+    if _raw_at(toks, lhs) == ".":
+        lhs += 1
+    while lhs < eq:
+        if token_name(_at(toks, lhs)) is None:
+            return
+        lhs += 1
+        while lhs < eq and _raw_at(toks, lhs) == "(":
+            close = match_paren_from(toks, lhs)
+            if close < 0 or close >= eq:
+                return
+            lhs = close + 1
+        if lhs == eq:
+            break
+        if _raw_at(toks, lhs) not in (".", "!") or toks[lhs].start > toks[lhs - 1].end:
+            return
+        lhs += 1
     name = _spelled_out_text(toks[eq + 1 :], source_names)
     if name is None:
         return

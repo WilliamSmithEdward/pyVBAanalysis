@@ -295,11 +295,11 @@ class NewExpr(Expr):
 
 @dataclass(slots=True)
 class AddressOfExpr(Expr):
-    """AddressOf procedureName expression."""
+    """AddressOf procedureName or AddressOf ModuleName.procedureName expression."""
 
     EXPR_KIND: ClassVar[ExprKind] = ExprKind.ADDRESS_OF
     span: Span
-    target: IdentifierExpr
+    target: IdentifierExpr | MemberAccessExpr
 
 
 @dataclass(slots=True)
@@ -471,6 +471,7 @@ class TypeFieldNode(Node):
     has_as_clause: bool | None = None
     as_type: str | None = None
     fixed_length: str | None = None
+    array_bounds: str | None = None
 
 
 @dataclass(slots=True)

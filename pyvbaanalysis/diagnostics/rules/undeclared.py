@@ -1271,7 +1271,15 @@ def _redim_target_names_in(
                     depth -= 1
                 elif depth == 0 and (k == i or toks[k - 1].raw_text == ","):
                     name = token_name(toks[k])
-                    if name and k + 1 < len(toks) and toks[k + 1].raw_text == "(":
+                    after_name = (
+                        k + 2
+                        if k + 1 < len(toks)
+                        and len(toks[k + 1].raw_text) == 1
+                        and toks[k + 1].raw_text in "$%&!#@^"
+                        and toks[k + 1].start == toks[k].end
+                        else k + 1
+                    )
+                    if name and after_name < len(toks) and toks[after_name].raw_text == "(":
                         out.add(name.lower())
     return out
 

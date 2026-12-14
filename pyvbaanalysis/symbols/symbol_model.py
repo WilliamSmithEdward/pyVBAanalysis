@@ -208,6 +208,8 @@ class VbaProjectClassMember:
     # `signature` keeps the event as written.
     event_params: list[VbaProcedureParam] | None = None
     attributes: list[VbaSymbolAttribute] | None = None
+    # Finer declaration kind for constants and enums: "constant" | "enum" | "enumMember".
+    symbol_kind: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

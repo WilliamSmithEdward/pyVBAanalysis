@@ -86,21 +86,27 @@ def check_refused_declarations(
     push: PushFn,
 ) -> None:
     _check_private_types_in_public_signatures(source, mod, module_kind, activity, push)
-    type_names: dict[str, Span] = {}
-    enum_names: dict[str, Span] = {}
+    type_names: dict[str, list[Span]] = {}
+    enum_names: dict[str, list[Span]] = {}
 
     # Two Enums or two Types of one name: Ambiguous name detected (XLIDE issue
-    # #639, measured in Excel 16.0).
-    def repeated_name(seen: dict[str, Span], name: str, span: Span, kinds: str) -> None:
-        if name.lower() in seen:
+    # #639, measured in Excel 16.0). Mutually exclusive #If/#Else arms do not conflict.
+    def repeated_name(seen: dict[str, list[Span]], name: str, span: Span, kinds: str) -> None:
+        key = name.lower()
+        prior = seen.get(key)
+        if prior is not None and any(
+            activity is None or not activity.mutually_exclusive(earlier, span) for earlier in prior
+        ):
             push(
                 "typeEnumNameConflict",
                 f"Two {kinds} in this module are both named '{name}'. This is a VBE compile "
                 "error: Ambiguous name detected.",
                 span,
             )
+        elif prior is not None:
+            prior.append(span)
         else:
-            seen[name.lower()] = span
+            seen[key] = [span]
 
     def const_groups(group: VariableGroupNode) -> None:
         if group.is_const:
@@ -215,17 +221,29 @@ def check_refused_declarations(
                 member.name_span if member.name_span is not None else member.span,
                 "Types",
             )
-    for name, span in enum_names.items():
-        type_span = type_names.get(name)
-        if type_span is not None:
-            later = type_span if type_span.start > span.start else span
-            push(
-                "typeEnumNameConflict",
-                f"A Type and an Enum in this module are both named "
-                f"'{source[later.start : later.end]}'. This is a VBE compile error: Ambiguous "
-                "name detected.",
-                later,
+    for name, e_spans in enum_names.items():
+        t_spans = type_names.get(name)
+        if t_spans is None:
+            continue
+        for span in e_spans:
+            conflict = next(
+                (
+                    type_span
+                    for type_span in t_spans
+                    if activity is None or not activity.mutually_exclusive(span, type_span)
+                ),
+                None,
             )
+            if conflict is not None:
+                later = conflict if conflict.start > span.start else span
+                push(
+                    "typeEnumNameConflict",
+                    f"A Type and an Enum in this module are both named "
+                    f"'{source[later.start : later.end]}'. This is a VBE compile error: Ambiguous "
+                    "name detected.",
+                    later,
+                )
+                break
 
 
 def _check_const_types(
@@ -269,8 +287,14 @@ def _check_private_types_in_public_signatures(
     activity: ConditionalActivityTracker | None,
     push: PushFn,
 ) -> None:
-    if module_kind is not ModuleSymbolKind.STANDARD and module_kind is not ModuleSymbolKind.CLASS:
+    if module_kind not in (
+        ModuleSymbolKind.STANDARD,
+        ModuleSymbolKind.CLASS,
+        ModuleSymbolKind.DOCUMENT,
+        ModuleSymbolKind.USERFORM,
+    ):
         return
+    is_object_module = module_kind is not ModuleSymbolKind.STANDARD
     private_enums: set[str] = set()
     private_types: set[str] = set()
     for member in active_module_members(mod, activity):
@@ -287,18 +311,15 @@ def _check_private_types_in_public_signatures(
         ):
             private_types.add(member.name.lower())
 
-    # A standard module may use its Private Types publicly; a class may not.
+    # A standard module may use its Private Types publicly; an object module
+    # (class, document, UserForm) may not.
     def refused(type_name: str | None) -> bool:
         if type_name is None:
             return False
         key = js_trim(_EMPTY_PARENS_END_RE.sub("", type_name, count=1)).lower()
-        return key in private_enums or (
-            module_kind is ModuleSymbolKind.CLASS and key in private_types
-        )
+        return key in private_enums or (is_object_module and key in private_types)
 
-    if len(private_enums) == 0 and (
-        module_kind is not ModuleSymbolKind.CLASS or len(private_types) == 0
-    ):
+    if len(private_enums) == 0 and (not is_object_module or len(private_types) == 0):
         return
 
     def report(span: Span) -> None:

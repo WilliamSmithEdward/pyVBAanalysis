@@ -116,12 +116,15 @@ def _label_references_in(
     refs: list[VbaProcedureLabelReference] = []
     for i, tok in enumerate(toks):
         word = first_word if i == 0 else token_word(tok)
+        # Member calls like `Application.Goto rng`, `Selection.GoTo wdGoToLine`,
+        # or `obj.Resume state` are not label jumps.
+        prev_tok = _at(toks, i - 1)
+        if prev_tok is not None and prev_tok.raw_text in (".", "!"):
+            continue
         if word in ("goto", "gosub"):
             if word == "goto" and _is_on_error_goto_disable_at(toks, i):
                 continue
-            ref = _label_reference_after(toks, span, i + 1, word)
-            if ref is not None:
-                refs.append(ref)
+            refs.extend(_label_references_after(toks, span, i + 1, word))
             continue
         if word == "resume":
             next_tok = _at(toks, i + 1)
@@ -189,11 +192,29 @@ def _on_error_goto_disable_target(toks: Sequence[VbaToken], index: int) -> bool:
 
 
 def _is_on_error_goto_disable_at(toks: Sequence[VbaToken], goto_index: int) -> bool:
-    return (
+    is_on_error = (
         token_word(_at(toks, goto_index - 2)) == "on"
         and token_word(_at(toks, goto_index - 1)) == "error"
-        and _on_error_goto_disable_target(toks, goto_index + 1)
+    ) or (
+        token_word(_at(toks, goto_index - 3)) == "on"
+        and token_word(_at(toks, goto_index - 2)) == "local"
+        and token_word(_at(toks, goto_index - 1)) == "error"
     )
+    return is_on_error and _on_error_goto_disable_target(toks, goto_index + 1)
+
+
+def _label_references_after(
+    toks: Sequence[VbaToken], base: Span, index: int, statement_kind: str
+) -> list[VbaProcedureLabelReference]:
+    rest = list(toks[index:])
+    end = next((j for j, tok in enumerate(rest) if token_word(tok) == "else"), -1)
+    selected = rest[:end] if end >= 0 else rest
+    refs: list[VbaProcedureLabelReference] = []
+    for group in split_top_level_token_groups(selected, 0, ","):
+        ref = _label_reference_group(group, base, statement_kind)
+        if ref is not None:
+            refs.append(ref)
+    return refs
 
 
 def _label_reference_after(
@@ -213,6 +234,23 @@ def _label_reference_group(
     group: Sequence[VbaToken], base: Span, statement_kind: str
 ) -> VbaProcedureLabelReference | None:
     content = [tok for tok in group if tok.kind is not TokenKind.COMMENT]
+    if (
+        len(content) == 2
+        and content[0].kind is not TokenKind.INTEGER_LITERAL
+        and token_name(content[0]) is not None
+        and content[1].start == content[0].end
+        and content[1].raw_text in ("%", "&", "!", "#", "@", "$", "^")
+    ):
+        label = _label_from_token(content[0], base)
+        if label is None:
+            return None
+        return VbaProcedureLabelReference(
+            key=label.key,
+            text=label.text,
+            span=label.span,
+            kind=label.kind,
+            statement_kind=statement_kind,
+        )
     if len(content) != 1:
         return None
     label = _label_from_token(content[0], base)

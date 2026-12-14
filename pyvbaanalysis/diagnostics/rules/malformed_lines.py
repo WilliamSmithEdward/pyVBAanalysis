@@ -103,6 +103,7 @@ def _is_member_name(words: Sequence[VbaToken], k: int) -> bool:
 _CASE_IS_OPERATORS = frozenset({"=", "<>", "<", ">", "<=", ">="})
 
 _TYPE_CHARACTER_RE = re.compile(r"^[$%&!#@]$")
+_PARAM_TYPE_CHARACTER_RE = re.compile(r"^[$%&!#@^]$")
 
 _Place = Literal["procedure", "top", "after"]
 
@@ -833,9 +834,9 @@ def _parameter_junk(param: Sequence[VbaToken]) -> VbaToken | None:
     if name is None:
         return None
     i += 1
-    # A type character glued to the name, `s$`, and an array's `()`.
+    # A type character glued to the name, `s$` / `x^`, and an array's `()`.
     after = _at(param, i)
-    if after is not None and after.start == name.end and _TYPE_CHARACTER_RE.search(after.raw_text):
+    if after is not None and after.start == name.end and _PARAM_TYPE_CHARACTER_RE.search(after.raw_text):
         i += 1
     if _raw_at(param, i) == "(" and _raw_at(param, i + 1) == ")":
         i += 2
@@ -850,13 +851,46 @@ def _parameter_junk(param: Sequence[VbaToken]) -> VbaToken | None:
     return nxt
 
 
+def _find_print_statement_head(toks: Sequence[VbaToken], head: int) -> int:
+    """Index of the `Print` token when a statement (or a single-line If's Then arm) is a Print statement."""
+
+    def check_at(start: int) -> int:
+        if start < len(toks) and token_text(toks[start]) == "print":
+            return start
+        if (
+            start + 2 < len(toks)
+            and toks[start + 1].raw_text == "."
+            and token_text(toks[start + 2]) == "print"
+        ):
+            return start + 2
+        return -1
+
+    if token_text(_at(toks, head)) != "if":
+        return check_at(head)
+    depth = 0
+    for i in range(head + 1, len(toks)):
+        raw = toks[i].raw_text
+        if raw == "(":
+            depth += 1
+        elif raw == ")":
+            depth -= 1
+        elif (
+            depth == 0
+            and token_text(toks[i]) == "then"
+            and _raw_at(toks, i - 1) not in (".", "!")
+        ):
+            return check_at(i + 1)
+    return -1
+
+
 def _check_value_keywords(
     source: str, span: Span, context: Literal["statement", "const"], push: PushFn
 ) -> None:
     """A statement keyword where a value goes: inside parentheses, after an
     assignment's `=`, after Print, and after Case."""
     toks = statement_tokens(source, span)
-    print_ = next((k for k, tok in enumerate(toks) if token_text(tok) == "print"), -1)
+    head = 1 if toks and is_decimal_line_number(toks[0]) else 0
+    print_ = _find_print_statement_head(toks, head)
     if context == "const":
         value_from = 0
     elif token_text(_at(toks, 0)) == "case":
@@ -938,19 +972,13 @@ _ARGUMENT_LIST_WORDS = frozenset(
 
 def _check_value_words(source: str, span: Span, push: PushFn) -> None:
     toks = statement_tokens(source, span)
-    # A Print list, `Debug.Print "a"; Tab(5)` or `Print #1, Spc(2)`, takes Tab and Spc.
-    print_ = next(
-        (
-            k
-            for k, tok in enumerate(toks)
-            if token_text(tok) == "print" and (k == 0 or toks[k - 1].raw_text == ".")
-        ),
-        -1,
-    )
     head = 1 if toks and is_decimal_line_number(toks[0]) else 0
+    is_if = token_text(_at(toks, head)) == "if"
+    # A Print list, `Debug.Print "a"; Tab(5)` or `Print #1, Spc(2)`, takes Tab and Spc.
+    print_ = _find_print_statement_head(toks, head)
     assigned = _value_start(source, span, toks)
     # After `=`; failing that, a Print list's items and an If's condition.
-    condition = assigned < 0 and print_ < 0 and token_text(_at(toks, head)) == "if"
+    condition = assigned < 0 and print_ < 0 and is_if
     value_from = assigned if assigned >= 0 else print_ + 1 if print_ >= 0 else head + 1 if condition else -1
     # The condition ends at Then; the arms are statements of their own.
     value_end = (
@@ -962,6 +990,8 @@ def _check_value_words(source: str, span: Span, push: PushFn) -> None:
     for i, tok in enumerate(toks):
         depth += 1 if tok.raw_text == "(" else -1 if tok.raw_text == ")" else 0
         word = token_text(tok)
+        if depth == 0 and i >= value_from >= 0 and tok.kind is TokenKind.KEYWORD and word == "else":
+            return
         error = VALUE_WORD_ERRORS.get(word)
         nxt = _raw_at(toks, i + 1)
         if (

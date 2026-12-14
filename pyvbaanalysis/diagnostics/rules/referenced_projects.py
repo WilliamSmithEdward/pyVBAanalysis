@@ -218,8 +218,8 @@ def check_referenced_project_names(
                     ):
                         report(f"{head}.{second}", absolute_span(stmt.span, toks[i + 2]))
                     continue
-                # Service.Nope(), Service being the referenced project's.
-                if referenced is not None and not _has_member(referenced[1], second):
+                # Service.Nope(), Service being the referenced project's (behind VBA and host globals).
+                if referenced is not None and not _is_vba_or_host_value(lower, host_model) and not _has_member(referenced[1], second):
                     report(f"{head}.{second}", absolute_span(stmt.span, toks[i + 2]))
 
         return visit

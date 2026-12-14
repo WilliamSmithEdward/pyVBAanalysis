@@ -46,10 +46,12 @@ def test_me_outside_object_module() -> None:
 
 
 def test_with_events_declarations() -> None:
-    assert "withevents-declaration" in _codes("Public WithEvents obj As Thing", ModuleSymbolKind.STANDARD)
-    assert "withevents-declaration" not in _codes("Public WithEvents obj As Thing", ModuleSymbolKind.CLASS)
+    assert "withevents-declaration" in _codes("Private WithEvents obj As Thing", ModuleSymbolKind.STANDARD)
+    assert "withevents-declaration" not in _codes("Private WithEvents obj As Thing", ModuleSymbolKind.CLASS)
+    # Public WithEvents is invalid even in a class (VBE compile error).
+    assert "withevents-declaration" in _codes("Public WithEvents obj As Thing", ModuleSymbolKind.CLASS)
     # WithEvents As New / array are invalid even in a class.
-    assert "withevents-declaration" in _codes("Public WithEvents obj As New Thing", ModuleSymbolKind.CLASS)
+    assert "withevents-declaration" in _codes("Private WithEvents obj As New Thing", ModuleSymbolKind.CLASS)
 
 
 def test_friend_declarations() -> None:

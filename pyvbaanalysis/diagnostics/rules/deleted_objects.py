@@ -32,10 +32,20 @@ from ...conditional import ConditionalActivityTracker
 from ...flow.procedure_labels import statement_label_declaration
 from ...lexer.token_helpers import match_paren_from
 from ...lexer.token_kinds import VbaToken, TokenKind
-from ...parser.nodes import BodyNode, ModuleNode, ProcedureNode, Span, is_leaf_statement
+from ...parser.nodes import (
+    BodyNode,
+    IfBlockNode,
+    ModuleNode,
+    ProcedureNode,
+    SelectBlockNode,
+    Span,
+    StatementNode,
+    is_leaf_statement,
+)
 from ...symbols.symbol_model import ModuleSymbols, SymbolVisibility, VbaSymbolKind
 from ...types.type_inference import procedure_symbol_for
 from ...types.type_names import normalize_type
+from ..block_headers import select_arms
 from ..context import PushFn
 from ..walker import (
     active_module_members,
@@ -197,9 +207,16 @@ def _check_procedure(
                 if re.search(rf"\b{re.escape(lower)}\b", text, re.ASCII):
                     ended.pop(lower, None)
                     ranges_of.pop(lower, None)
-            child = getattr(node, "body", None)
-            if isinstance(child, list):
-                stack.append(_Run(iter(child)))
+            if isinstance(node, IfBlockNode):
+                for branch in reversed(node.branches):
+                    stack.append(_Run(iter(branch.body)))
+            elif isinstance(node, SelectBlockNode):
+                for arm in reversed(select_arms(source, node.body)):
+                    stack.append(_Run(iter(arm)))
+            else:
+                child = getattr(node, "body", None)
+                if isinstance(child, list):
+                    stack.append(_Run(iter(child)))
             continue
         # A label is reached from wherever a jump to it runs: an error
         # handler from any line after its On Error GoTo, the Delete's
@@ -207,6 +224,14 @@ def _check_procedure(
         if statement_label_declaration(source, node.span) is not None:
             ended.clear()
             ranges_of.clear()
+        if isinstance(node, StatementNode) and node.single_line_if_branches:
+            for branch_span in node.single_line_if_branches:
+                for b_tok in statement_tokens_after_leading_label(source, branch_span):
+                    b_lower = _lower_name(b_tok)
+                    if b_lower:
+                        ended.pop(b_lower, None)
+                        ranges_of.pop(b_lower, None)
+            continue
         toks = statement_tokens_after_leading_label(source, node.span)
         head = token_text(_at(toks, 0))
         # `Set x = ...` gives x a new object.
@@ -252,12 +277,26 @@ def _check_procedure(
             # closed workbook and a range of that sheet.
             _end_from(subject, toks[0].raw_text, how, ended, ranges_of)
             continue
+        # Bare call arguments can be rebound ByRef, including the first
+        # argument (`Restore n`, `Me.Restore n`, `Restore target:=n`).
+        # Forget them before inspecting uses.
         for i, tok in enumerate(toks):
             passed_lower = _lower_name(tok)
-            first_arg = i == 1 or (i == 2 and head == "call")
             before_token = _at(toks, i - 1)
+            after_callee = (
+                before_token is not None
+                and before_token.kind in (TokenKind.IDENTIFIER, TokenKind.BRACKETED_IDENTIFIER)
+                and tok.start > before_token.end
+            )
             after = _at(toks, i + 1)
-            if passed_lower and (before_token is not None and (before_token.raw_text in ("(", ",") or (first_arg and before_token.kind is TokenKind.IDENTIFIER))) and (after is None or after.raw_text in (")", ",")):
+            if (
+                passed_lower
+                and (
+                    (before_token is not None and before_token.raw_text in ("(", ",", ":="))
+                    or after_callee
+                )
+                and (after is None or after.raw_text in (")", ","))
+            ):
                 ended.pop(passed_lower, None)
                 ranges_of.pop(passed_lower, None)
         _report(toks, node.span.start, ended, push)

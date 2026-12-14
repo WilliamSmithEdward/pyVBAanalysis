@@ -1091,9 +1091,26 @@ class _ConditionalExpressionParser:
             self._index += relational[1] if relational is not None else 1
             right_start = self._index
             right = (cast("ConditionalValue | None", (yield self._parse_concat())))
+            variant_order = False
             if relational is not None:
                 for_left = self._literal_conversion(right_start, self._index)
                 for_right = self._literal_conversion(left_start, left_end)
+                left_is_string_lit = (
+                    left_end == left_start + 1
+                    and left_start < len(self._tokens)
+                    and self._tokens[left_start].kind is TokenKind.STRING_LITERAL
+                )
+                right_is_string_lit = (
+                    self._index == right_start + 1
+                    and right_start < len(self._tokens)
+                    and self._tokens[right_start].kind is TokenKind.STRING_LITERAL
+                )
+                variant_order = (
+                    not for_left
+                    and not for_right
+                    and not left_is_string_lit
+                    and not right_is_string_lit
+                )
                 if for_left:
                     self._require_convertible(left, for_left)
                 if for_right:
@@ -1103,7 +1120,7 @@ class _ConditionalExpressionParser:
             if left is None or right is None:
                 left = None
             elif relational is not None:
-                left = _compare(relational[0], left, right)
+                left = _compare(relational[0], left, right, variant_order)
             else:
                 left = _like(left, right) if word == "like" else _is(left, right)
 
@@ -1542,7 +1559,12 @@ def _numeric_result(op: str, a: float, b: float) -> int | float | None:
     return _js_value(power) if math.isfinite(power) else None
 
 
-def _compare(op: str, left: ConditionalValue, right: ConditionalValue) -> ConditionalValue | None:
+def _compare(
+    op: str,
+    left: ConditionalValue,
+    right: ConditionalValue,
+    variant_order: bool = False,
+) -> ConditionalValue | None:
     """A comparison: two strings compare as text, without regard to case, and
     so does a string against Empty, which is ""; anything else compares as
     numbers. Null against anything is Null."""
@@ -1565,6 +1587,15 @@ def _compare(op: str, left: ConditionalValue, right: ConditionalValue) -> Condit
         a_text = text_left.lower()
         b_text = text_right.lower()
         order = -1 if a_text < b_text else 1 if a_text > b_text else 0
+    elif (
+        variant_order
+        and (isinstance(left, str) != isinstance(right, str))
+        and not _is_special(left, "empty")
+        and not _is_special(right, "empty")
+    ):
+        # MS-VBAL 5.6.9.5: Variant-to-Variant comparison orders every numeric
+        # Variant strictly less than every String Variant (#Const N = 1 < #Const S = "1").
+        order = 1 if isinstance(left, str) else -1
     else:
         a = _number_of(left)
         b = _number_of(right)
@@ -1619,8 +1650,8 @@ def _like_pattern_regex(pattern: str) -> re.Pattern[str] | None:
             if negated:
                 items = items[1:]
             if not items:
-                # `[]` matches nothing at all, `[!]` any one character.
-                source += r"[\s\S]" if negated else "(?!)"
+                # MS-VBAL 5.6.9.6: `[]` matches zero characters, `[!]` matches a literal `!`.
+                source += "!" if negated else ""
             else:
                 escaped = "".join(c if c == "-" else re.escape(c) for c in items)
                 source += f"[^{escaped}]" if negated else f"[{escaped}]"

@@ -177,7 +177,13 @@ def worksheet_function_refusal(name: str, args: Sequence[Sequence[VbaToken]]) ->
         items = _array_literal(args[1] if len(args) > 1 else None)
         third = values[2] if len(values) > 2 else None
         exact = _is_number(third) and third == 0
-        if items is None or not exact or a is None or any(_is_number(item) != _is_number(a) for item in items):
+        if (
+            items is None
+            or not exact
+            or a is None
+            or (isinstance(a, str) and any(ch in a for ch in "*?~"))
+            or any(_is_number(item) != _is_number(a) for item in items)
+        ):
             return None
 
         def same(item: Literal) -> bool:
