@@ -326,7 +326,14 @@ def _check_statement_forms(
                         "Case Is takes one value: a range with To is a Case of its own.",
                         "Syntax error",
                     )
-                elif (_raw_at(item, 1) or "") not in _CASE_IS_OPERATORS:
+                elif (
+                    (
+                        item[1].canonical_text
+                        if len(item) > 1 and item[1].canonical_text is not None
+                        else _raw_at(item, 1)
+                    )
+                    or ""
+                ) not in _CASE_IS_OPERATORS:
                     second = _at(item, 1)
                     report(
                         item[0],

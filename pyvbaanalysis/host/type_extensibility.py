@@ -64,7 +64,7 @@ def _lowered_closed_type_names(library: str) -> frozenset[str]:
 # Worksheets interface is open but lists the same 29 members as Sheets, so the
 # model's Worksheets is closed exactly as far as Sheets is. Upstream keeps this map
 # private, so it is transcribed here; the closed set itself stays extracted.
-_EXCEL_TYPES_STANDING_FOR: dict[str, str] = {"Worksheets": "Sheets"}
+_EXCEL_TYPES_STANDING_FOR: dict[str, str] = {"Worksheets": "Sheets", "Charts": "Sheets"}
 
 
 def host_type_resolves_when_compiling(qualified_name: str) -> bool:

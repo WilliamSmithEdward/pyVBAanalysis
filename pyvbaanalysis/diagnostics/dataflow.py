@@ -1073,7 +1073,14 @@ def tracked_locals_named_whole(
             continue
         prev = toks[i - 1].raw_text
         nxt = _at(toks, i + 1)
-        if prev in (".", "!") or (nxt is not None and nxt.raw_text in ("(", ".", "!")):
+        nxt2 = _at(toks, i + 2)
+        empty_array_parens = (
+            nxt is not None and nxt.raw_text == "(" and nxt2 is not None and nxt2.raw_text == ")"
+        )
+        if prev in (".", "!") or (
+            nxt is not None
+            and ((nxt.raw_text == "(" and not empty_array_parens) or nxt.raw_text in (".", "!"))
+        ):
             continue
         if token_word(nxt) == "is":
             continue

@@ -1593,7 +1593,7 @@ def _facts_from(current: ReachingAssignments, source: str) -> ConditionFacts:
 
 
 # The declared types a fraction is kept whole in, half to even: `n As Long = 2.5` holds 2.
-_WHOLE_TYPES: frozenset[str] = frozenset({"byte", "integer", "long", "longlong", "longptr", "boolean"})
+_WHOLE_TYPES: frozenset[str] = frozenset({"byte", "integer", "long", "longlong", "longptr"})
 
 
 def _float_literal_value(raw: str) -> float:
@@ -1618,8 +1618,19 @@ def _held_value(current: ReachingAssignments, lower: str, declared: DeclaredFact
     Enum member of the module, `m = mA` and the bare `mB`. A fraction or a date
     into a type the walk does not know is not followed."""
     toks = current.get(lower)
+    declared_type = declared.type(lower) if declared is not None else None
     literal = _literal_of(toks)
     if literal is not None:
+        if declared_type == "boolean" and isinstance(literal, (int, float)) and not isinstance(literal, bool):
+            return 0 if literal == 0 else -1
+        # A numeric variable assigned a string literal (e.g. `Dim i As Integer: i = "5"`)
+        # stores a coerced number, not a String; keeping the raw string would make
+        # `i = "05"` evaluate as `"5" = "05"` -> False.
+        if isinstance(literal, str) and declared_type is not None and (
+            declared_type in _WHOLE_TYPES
+            or declared_type in ("single", "double", "currency", "date", "boolean")
+        ):
+            return None
         return literal
     if toks is None:
         return declared.constant(lower) if declared is not None else None
@@ -1631,7 +1642,6 @@ def _held_value(current: ReachingAssignments, lower: str, declared: DeclaredFact
         if toks is VARIANT_EMPTY or declared is None:
             return None
         return declared.constant(_lower_name(tok) or "")
-    declared_type = declared.type(lower) if declared is not None else None
     number = (
         _float_literal_value(tok.raw_text)
         if tok.kind is TokenKind.FLOAT_LITERAL
@@ -1641,6 +1651,8 @@ def _held_value(current: ReachingAssignments, lower: str, declared: DeclaredFact
     )
     if number is None or not math.isfinite(number) or declared_type is None:
         return None
+    if declared_type == "boolean":
+        return 0 if number == 0 else -1
     if declared_type in _WHOLE_TYPES:
         return bankers_round(number) + 0
     # A Single compares with a literal in ways this does not follow

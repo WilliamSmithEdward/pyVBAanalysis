@@ -56,7 +56,7 @@ class _LocalDeclaration:
 
 
 # Words after which a name is a label, a type or an object, never a value read.
-_NOT_A_VALUE_AFTER = frozenset({"as", "new", "goto", "gosub", "resume"})
+_NOT_A_VALUE_AFTER = frozenset({"as", "new", "goto", "gosub", "resume", "raiseevent"})
 
 _EXPLICIT_RE = re.compile(r"^explicit\b", re.IGNORECASE | re.ASCII)
 _LINE_BREAK_RE = re.compile(r"\r|\n")
@@ -207,6 +207,31 @@ def _is_value_use(tokens: Sequence[VbaToken], i: int) -> bool:
         return False
     if after is not None and after.raw_text == ":=":
         return False
+    # Two-word `Go To <label>`.
+    if token_text(before) == "to" and i - 2 >= 0 and token_text(tokens[i - 2]) == "go":
+        return False
+    # `TypeOf expr Is <TypeName>`.
+    if token_text(before) == "is":
+        k = i - 2
+        while (
+            k >= 0
+            and tokens[k].kind is not TokenKind.NEWLINE
+            and tokens[k].kind is not TokenKind.COLON
+        ):
+            if token_text(tokens[k]) == "typeof":
+                return False
+            k -= 1
+    # `Open ... Access Read/Write`: `Access` is a clause keyword, not a variable.
+    if token_text(tokens[i]) == "access" and token_text(after) in ("read", "write"):
+        k = i - 1
+        while (
+            k >= 0
+            and tokens[k].kind is not TokenKind.NEWLINE
+            and tokens[k].kind is not TokenKind.COLON
+        ):
+            if token_text(tokens[k]) == "open":
+                return False
+            k -= 1
     # Comma-separated label targets in `On expr GoTo L1, L2` / `On expr GoSub L1, L2`.
     if before is not None and before.raw_text == ",":
         k = i - 2

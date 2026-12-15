@@ -3304,18 +3304,22 @@ def _check_for_counter(
         or not _is_integer(step_value.value)
     ):
         return
+    # VBA converts start, limit and step to the counter's integer type using
+    # banker's rounding before the loop runs (`For b = 0 To 254.4` ends at 254).
+    limit_val = limit.value if type_name == "longlong" else _round(limit.value)
     # The counter's last value is the start plus whole steps: `For i = 1 To 32766
     # Step 2` ends at 32765 and runs (measured). A step of 1 or -1 ends at the
     # limit whatever the start.
     eq = next((i for i, tok in enumerate(toks) if tok.raw_text == "="), -1)
     start = _fold(_without_comments(toks[eq + 1 : to]), header.start, names) if eq > 0 else None
     if abs(step_value.value) == 1:
-        last = limit.value
-    elif isinstance(start, _Typed) and _is_integer(start.value):
-        passes = _js_floor((limit.value - start.value) / step_value.value)
+        last = limit_val
+    elif isinstance(start, _Typed):
+        start_val = start.value if type_name == "longlong" else _round(start.value)
+        passes = _js_floor((limit_val - start_val) / step_value.value)
         if passes < 0:
             return  # the loop body never runs and the counter stays at the start
-        last = start.value + passes * step_value.value
+        last = start_val + passes * step_value.value
     else:
         return
     last_shown = js_number_to_string(last)

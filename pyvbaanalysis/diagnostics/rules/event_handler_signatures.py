@@ -158,7 +158,9 @@ def check_event_handler_signatures(
             sources,
         )
         for control in opts.implicit_members or []:
-            _add_host_events(control.name, control.type, member_ctx, sources)
+            event_class = getattr(control, "event_class", None)
+            target_type = event_class if isinstance(event_class, str) and event_class else control.type
+            _add_host_events(control.name, target_type, member_ctx, sources)
     elif module_kind is ModuleSymbolKind.USERFORM:
         add("UserForm", "MSForms.UserForm", _VBA_USERFORM)
         # A control's handlers take its own events and the extender's
@@ -176,6 +178,8 @@ def check_event_handler_signatures(
                 class_name = _event_class_of(decl.as_type, member_ctx)
                 if class_name:
                     add(decl.name, class_name)
+                elif decl.as_type:
+                    _add_host_events(decl.name, decl.as_type, member_ctx, sources)
         elif isinstance(member, ProcedureNode):
             procedures.append(member)
     if len(sources) == 0 and len(project_sources) == 0:

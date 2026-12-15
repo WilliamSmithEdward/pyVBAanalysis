@@ -2035,7 +2035,8 @@ def _unallocated_dynamic_array_index_accesses(
         lower = name.lower() if name else None
         if not name or not lower or lower not in arrays or state.get(lower) != "unallocated":
             continue
-        if match_paren_from(toks, i + 1) <= i + 1:
+        # Empty `arr()` passes the whole array ByRef rather than indexing an element.
+        if match_paren_from(toks, i + 1) <= i + 2:
             continue
         out.append((name, Span(span.start + toks[i].start, span.start + toks[i].end)))
     return out
@@ -3561,7 +3562,8 @@ def _fixed_array_subscript_violations(
         if decl is None and (counters is None or len(counters) == 0):
             continue
         close = match_paren_from(toks, i + 1)
-        if close <= i + 1:
+        # Empty `arr()` passes the whole array ByRef rather than indexing an element.
+        if close <= i + 2:
             continue
         arg_toks = _without_comments(toks[i + 2 : close])
         slots = split_top_level_token_groups(arg_toks, 0, ",")

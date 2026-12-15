@@ -611,6 +611,20 @@ def validate_arity(
                 )
                 continue
             seen.add(lower)
+        if not slot_order_reported and not has_param_array and first_named > len(params):
+            extra = call.slots[len(params)]
+            extra_span = (
+                Span(call.slice_start + extra[0].start, call.slice_start + extra[-1].end)
+                if extra
+                else (call.slot_spans[len(params)] if call.slot_spans else call.name_span)
+            )
+            push(
+                "argumentCount",
+                f"Too many arguments for '{display_name}': expected at most {len(params)}. "
+                f"This is a VBE compile error: Wrong number of arguments or invalid property assignment.",
+                extra_span,
+            )
+            return
         # `TTwo a:=1` leaves b out: every parameter that is not Optional needs an
         # argument, by position or by name (XLIDE issue #410, measured in Excel
         # 16.0). The names were all good, or a report above stands instead.

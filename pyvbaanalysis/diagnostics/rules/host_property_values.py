@@ -314,6 +314,7 @@ def formula_string_problem(target: _OwnedMember, value_tokens: Sequence[VbaToken
     if not text.startswith("=") or len(text) < 2:
         return None
     depth = 0
+    bracket_depth = 0
     in_string = False
     in_single_quote = False
     why: str | None = None
@@ -334,10 +335,21 @@ def formula_string_problem(target: _OwnedMember, value_tokens: Sequence[VbaToken
                 in_single_quote = False
             i += 1
             continue
+        if bracket_depth > 0:
+            if ch == "'" and i + 1 < len(text):
+                i += 1
+            elif ch == "[":
+                bracket_depth += 1
+            elif ch == "]":
+                bracket_depth -= 1
+            i += 1
+            continue
         if ch == '"':
             in_string = True
         elif ch == "'":
             in_single_quote = True
+        elif ch == "[":
+            bracket_depth += 1
         elif ch == "(":
             depth += 1
         elif ch == ")":

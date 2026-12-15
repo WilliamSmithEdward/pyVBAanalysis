@@ -9,7 +9,6 @@ project context the arm stays silent in both implementations.
 
 from __future__ import annotations
 
-import pytest
 from oracle_support import (
     accepted_cases,
     assert_oracle_behavior,
@@ -58,10 +57,6 @@ def test_for_each_scalar_source() -> None:
     assert "for-each-source-type" in _codes(src)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Upstream parity bug xlide_vscode#1842: checkForEachLoopTypes duplicates module Types in projectTypes",
-)
 def test_for_each_udt_control_variable_fires() -> None:
     src = (
         "Public Type TItem\n    Value As Long\nEnd Type\n\n"
@@ -71,10 +66,6 @@ def test_for_each_udt_control_variable_fires() -> None:
     assert "for-each-control-variable-type" in _project_codes(src)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Upstream parity bug xlide_vscode#1842: checkForEachLoopTypes duplicates module Enums in projectTypes",
-)
 def test_for_each_enum_control_variable_fires() -> None:
     src = (
         "Public Enum EColor\n    Red = 1\nEnd Enum\n\n"
@@ -101,17 +92,9 @@ def test_valid_for_each_silent() -> None:
 
 
 def test_oracle_asserted_cases() -> None:
-    # Upstream parity bug xlide_vscode#1842: checkForEachLoopTypes duplicates
-    # module-local Types in projectTypes, making them ambiguous under project context.
-    known_parity_skip = frozenset({"for_each_udt_control_variable_compile"})
     for code in _CODES:
         if asserted_cases(code):
-            assert (
-                assert_oracle_behavior(
-                    code, known_parity_skip if code == "for-each-control-variable-type" else frozenset()
-                )
-                > 0
-            )
+            assert assert_oracle_behavior(code) > 0
 
 
 def test_no_false_positives_on_accepted_cases() -> None:

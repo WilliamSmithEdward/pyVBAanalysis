@@ -42,7 +42,9 @@ from ...host.host_model import (
     HostObjectModel,
     get_excel_object_model,
     get_host_members,
+    is_msforms_library_value,
     is_office_library_value,
+    msforms_library_unreferenced,
     office_library_unreferenced,
     resolve_host_enum,
     resolve_host_global_member,
@@ -193,7 +195,7 @@ def check_builtins_read_bare(
         def visit(
             stmt: LeafStatementNode,
             proc_sym: VbaSymbol | None = proc_sym,
-            redim: AbstractSet[str] = redim,
+            redim: Mapping[str, int] = redim,
         ) -> None:
             for span in statement_and_branch_spans(stmt):
                 toks = statement_tokens(source, span)
@@ -340,7 +342,10 @@ def _project_member_form_problem(
         open_ = member.signature.find("(")
         first_param = member.signature[open_ + 1 :].lstrip(JS_WHITESPACE) if open_ >= 0 else ""
         index_required = (
-            len(first_param) > 0 and not first_param.startswith(")") and not first_param.startswith("[")
+            len(first_param) > 0
+            and not first_param.startswith(")")
+            and not first_param.startswith("[")
+            and re.match(r"ParamArray\b", first_param, re.IGNORECASE | re.ASCII) is None
         )
         return (
             f"Argument not optional: property '{member.name}' takes an index, as in "
@@ -964,16 +969,21 @@ def check_undeclared_variables(
     # Office's constants, enums and its own name are "Variable not defined"
     # (measured in Access 16.0), though the host model merges them in.
     office_unreferenced = office_library_unreferenced(project.referenced_libraries)
+    msforms_unreferenced = msforms_library_unreferenced(project.referenced_libraries)
 
     def is_library_name(lower: str) -> bool:
         return lower == "vba" or (
-            lower in library_qualifiers and not (office_unreferenced and lower == "office")
+            lower in library_qualifiers
+            and not (office_unreferenced and lower == "office")
+            and not (msforms_unreferenced and lower == "msforms")
         )
 
     def is_host_value(name: str) -> bool:
         return (
-            resolve_host_constant(name, host_model) is not None or resolve_host_enum(name, host_model) is not None
-        ) and not (office_unreferenced and is_office_library_value(name, host_model))
+            (resolve_host_constant(name, host_model) is not None or resolve_host_enum(name, host_model) is not None)
+            and not (office_unreferenced and is_office_library_value(name, host_model))
+            and not (msforms_unreferenced and is_msforms_library_value(name, host_model))
+        )
 
     referenced_names = _referenced_project_bare_names(project.referenced_project_surfaces)
     # Behind a referenced project that was not read, a name the rule cannot place is
@@ -1005,7 +1015,7 @@ def check_undeclared_variables(
     # `ReDim items(2) As Long` at procedure level DECLARES `items` when nothing else
     # does (MS-VBAL 5.4.3.3), and Option Explicit accepts it (XLIDE issue #99, runs
     # in Excel 16.0). Per procedure, below.
-    redim_declared: AbstractSet[str] = frozenset()
+    redim_declared: Mapping[str, int] = {}
 
     # A stdole constant or LoadPicture read as a value. Written to, it is the VBE's
     # "Assignment to constant not permitted" or "Variable required" (`Color = 1`,
@@ -1028,15 +1038,18 @@ def check_undeclared_variables(
         proc_sym: VbaSymbol | None,
         context: BareIdentifierContext,
         span: Span | None = None,
+        statement_start: int | None = None,
     ) -> bool:
         lower = name.lower()
+        redim_at = redim_declared.get(lower)
+        at_offset = span.start if span is not None else statement_start
         return (
             (is_library_name(lower) and (span is None or stands_before_dot(span)))
             # `Me = 1` in an object module assigns Me's default member: it
             # compiles, and raises 438 only if there is none (measured in
             # Excel 16.0). In a standard module Me has its own rule.
             or (lower == "me" and module_kind is not None and module_kind is not ModuleSymbolKind.STANDARD)
-            or lower in redim_declared
+            or (redim_at is not None and (at_offset is None or at_offset >= redim_at))
             # Step and the B and BF flags of a drawing method's special form,
             # `Me.Line Step(1, 1)-(2, 2), , BF` (drawing_forms.py).
             or (span is not None and is_drawing_form_word(source, span))
@@ -1148,7 +1161,7 @@ def check_undeclared_variables(
             for ref in value_read_references(
                 source,
                 span,
-                lambda name: is_known(name, proc_sym, BareIdentifierContext.EXPRESSION),
+                lambda name: is_known(name, proc_sym, BareIdentifierContext.EXPRESSION, None, span.start),
                 module_signatures,
                 project_members,
             ):
@@ -1179,28 +1192,35 @@ def check_undeclared_variables(
                 in_value = False
                 continue
             name = token_name(tok) if tok.kind is TokenKind.IDENTIFIER else None
+            tok_span = Span(span.start + tok.start, span.start + tok.end)
             # A name before a `.` qualifies: `Module2.B1`, `Excel.xlUp`.
             qualifier = _raw_at(toks, i + 1) == "."
+            bare_library = (
+                name is not None and is_library_name(name.lower()) and not stands_before_dot(tok_span)
+            )
             if (
                 not in_value
                 or not name
                 or qualifier
                 or _raw_at(toks, i - 1) == "."
                 or _raw_at(toks, i - 1) == "!"
-                or is_known(name, proc_sym, BareIdentifierContext.EXPRESSION)
+                or (not bare_library and is_known(name, proc_sym, BareIdentifierContext.EXPRESSION))
             ):
                 continue
             push(
                 "undeclaredVariable",
-                f"'{name}' is not defined, and an Enum member's value must be a constant. "
+                f"'{name}' names a library or project, which stands only before a dot. "
+                "This is a VBE compile error: Expected variable or procedure, not project."
+                if bare_library
+                else f"'{name}' is not defined, and an Enum member's value must be a constant. "
                 "This is a VBE compile error: Constant expression required."
                 if enum_member
                 else f"Variable not defined: '{name}'. Declare it before using it in {what}, "
                 "or remove Option Explicit.",
-                Span(span.start + tok.start, span.start + tok.end),
+                tok_span,
             )
 
-    redim_declared = frozenset()
+    redim_declared = {}
     for member in active_module_members(mod, activity):
         if isinstance(member, VariableGroupNode) and member.is_const:
             check_value(member.span, None, False)
@@ -1246,11 +1266,11 @@ def _host_evaluates_bracketed_names(host_model: HostObjectModel | None) -> bool:
 
 def _redim_target_names_in(
     source: str, body: Sequence[BodyNode], activity: ConditionalActivityTracker | None
-) -> set[str]:
+) -> dict[str, int]:
     """Lower-cased names a procedure's ReDim statements size: `ReDim name(...)`,
     `ReDim Preserve name(...)`, and each further `, name(...)`. A ReDim of an
     undeclared name declares it, so these count as declared for the procedure."""
-    out: set[str] = set()
+    out: dict[str, int] = {}
     for node in iter_body_nodes(body, inactive_node_skip(activity)):
         if not is_leaf_statement(node):
             continue
@@ -1280,7 +1300,11 @@ def _redim_target_names_in(
                         else k + 1
                     )
                     if name and after_name < len(toks) and toks[after_name].raw_text == "(":
-                        out.add(name.lower())
+                        lower = name.lower()
+                        at = span.start + toks[k].start
+                        prev = out.get(lower)
+                        if prev is None or at < prev:
+                            out[lower] = at
     return out
 
 

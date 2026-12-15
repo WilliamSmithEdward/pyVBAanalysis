@@ -24,7 +24,11 @@ import re
 from collections.abc import Sequence
 
 from ...conditional import ConditionalActivityTracker
-from ...constants.integer_constant_expression import parse_vba_integer_literal
+from ...constants.integer_constant_expression import (
+    evaluate_integer_constant_expression,
+    parse_vba_integer_literal,
+)
+from ..const_expr import collect_module_literal_integer_constants
 from ...js_compat import JS_WHITESPACE, js_number, js_trim
 from ...lexer.token_kinds import TokenKind, VbaToken
 from ...parser.nodes import (
@@ -77,10 +81,13 @@ def check_declaration_forms(
         elif isinstance(member, VariableGroupNode):
             _check_group_names(source, member, push)
         elif isinstance(member, EnumNode):
+            enum_constants = collect_module_literal_integer_constants(mod, activity)
             for item in member.members:
                 if item.value_raw is None or is_inactive_node(activity, item):
                     continue
                 value = _literal_number(raw_expression_tokens(item.value_raw))
+                if value is None:
+                    value = evaluate_integer_constant_expression(item.value_raw, enum_constants)
                 if value is not None and (value < _LONG_RANGE_MIN or value > _LONG_RANGE_MAX):
                     push(
                         "constOverflow",

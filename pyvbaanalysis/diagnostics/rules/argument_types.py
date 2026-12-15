@@ -31,6 +31,7 @@ from ...parser.nodes import (
     LeafStatementNode,
     ProcedureNode,
     Span,
+    StatementNode,
     VariableGroupNode,
     WhileBlockNode,
     is_leaf_statement,
@@ -147,11 +148,16 @@ def check_argument_types(
                 saw_label = False
 
                 def record(span: Span, unsafe: bool) -> None:
-                    for tok in statement_tokens(source, span):
+                    counts: dict[str, int] = {}
+                    toks = statement_tokens(source, span)
+                    for tok in toks:
                         name = token_name(tok)
                         lowered = name.lower() if name else None
-                        if lowered and lowered not in found:
-                            found[lowered] = -1 if unsafe else span.start
+                        if lowered:
+                            counts[lowered] = counts.get(lowered, 0) + 1
+                    for lowered, count in counts.items():
+                        if lowered not in found:
+                            found[lowered] = -1 if (unsafe or count > 1) else span.start
 
                 stack: list[
                     tuple[Iterator[BodyNode], bool] | tuple[Span, Sequence[BodyNode], bool]
@@ -173,7 +179,11 @@ def check_argument_types(
                         if is_leaf_statement(node):
                             if statement_label_declaration(source, node.span) is not None:
                                 saw_label = True
-                            record(node.span, in_loop or saw_label)
+                            is_single_line_if = (
+                                isinstance(node, StatementNode)
+                                and node.single_line_if_branches is not None
+                            )
+                            record(node.span, in_loop or saw_label or is_single_line_if)
                             continue
                         if isinstance(node, VariableGroupNode):
                             continue

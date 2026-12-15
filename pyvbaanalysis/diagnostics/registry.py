@@ -674,7 +674,14 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     DiagnosticRuleEntry(
         name="vbaLibraryMembers",
         run=lambda ctx, push: check_vba_library_members(
-            ctx.source, ctx.mod, ctx.symbols, ctx.opts.project_visible_symbols, ctx.activity, push, _host_name(ctx)
+            ctx.source,
+            ctx.mod,
+            ctx.symbols,
+            ctx.opts.project_visible_symbols,
+            ctx.activity,
+            push,
+            _host_name(ctx),
+            ctx.opts.host_model,
         ),
     ),
     DiagnosticRuleEntry(
@@ -749,7 +756,9 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     ),
     DiagnosticRuleEntry(
         name="propertySetterValueParameters",
-        run=lambda ctx, push: check_property_setter_value_parameters(ctx.source, ctx.mod, ctx.activity, push),
+        run=lambda ctx, push: check_property_setter_value_parameters(
+            ctx.source, ctx.mod, ctx.activity, push, ctx.opts
+        ),
     ),
     DiagnosticRuleEntry(
         name="propertyAccessorSignatures",
@@ -759,7 +768,7 @@ DIAGNOSTIC_RULE_REGISTRY: tuple[DiagnosticRuleEntry, ...] = (
     ),
     DiagnosticRuleEntry(
         name="parameterOrder",
-        run=lambda ctx, push: check_parameter_order(ctx.source, ctx.mod, ctx.activity, push),
+        run=lambda ctx, push: check_parameter_order(ctx.source, ctx.mod, ctx.activity, push, ctx.symbols),
     ),
     DiagnosticRuleEntry(
         name="parameterDefaultValues",

@@ -29,6 +29,7 @@ from ...completion.member_access import (
 )
 from ...conditional import ConditionalActivityTracker, inactive_node_skip
 from ...host.host_model import get_host_type, is_dispatch_only_host_type, resolve_host_enum
+from ...host.host_property_arguments import HOST_PROPERTY_ARGUMENTS
 from ...js_compat import JS_WHITESPACE, js_number, js_number_to_string, js_trim
 from ...lexer.token_helpers import match_paren_from, split_top_level_token_groups
 from ...lexer.token_kinds import TokenKind, VbaToken
@@ -2133,7 +2134,8 @@ def _host_read_only_assignment_error(
         )
     if not uses_set:
         return "Can't assign to read-only property"
-    return "Invalid use of property" if target.owner.startswith("Excel.") else None
+    has_args = with_parameters or f"{target.owner}.{target.name}".lower() in HOST_PROPERTY_ARGUMENTS
+    return "Invalid use of property" if not has_args else None
 
 
 def _late_bound_receiver(source: str, offset: int, member_ctx: MemberCompletionContext) -> bool:
@@ -2330,7 +2332,22 @@ def check_member_assignment_types(
             and not assignment.uses_set
             and not assignment.with_arguments
         ):
-            problem = host_property_value_problem(target, assignment.value_tokens, known)
+            boolean_false_accepted = (
+                (target.owner == "Excel.Window" and target.name.lower() == "zoom")
+                or (target.owner == "Excel.Font" and target.name.lower() == "underline")
+            )
+
+            def known_for_target(tokens: Sequence[VbaToken]) -> int | float | None:
+                num = known(tokens)
+                if num == 0 and boolean_false_accepted:
+                    val = [tok for tok in tokens if tok.kind is not TokenKind.COMMENT]
+                    val_name = token_name(val[0]) if len(val) == 1 else None
+                    lwr = val_name.lower() if val_name is not None else None
+                    if lwr is not None and boolean_names is not None and lwr in boolean_names:
+                        return None
+                return num
+
+            problem = host_property_value_problem(target, assignment.value_tokens, known_for_target)
             if problem and value_span is not None:
                 push("hostPropertyValueOutOfRange", problem, value_span)
                 return
@@ -2737,12 +2754,19 @@ def check_set_assignments(
             # `Set v = 5` and `Set v = n` (where n is scalar) are refused whatever v is
             # ("Object required", XLIDE issue #125, measured in Excel 16.0).
             if not target_type or target_type == "variant":
-                if len(value) == 1 and _is_scalar_literal_token(value[0]):
+                signed_scalar_literal = (
+                    len(value) == 2
+                    and value[0].raw_text in ("-", "+")
+                    and _is_scalar_literal_token(value[1])
+                )
+                if (len(value) == 1 and _is_scalar_literal_token(value[0])) or signed_scalar_literal:
+                    last_tok = value[-1]
+                    shown_literal = "".join(t.raw_text for t in value)
                     push(
                         "setRequiresObject",
-                        f"Set assigns an object reference, but {value[0].raw_text} is a literal value. "
+                        f"Set assigns an object reference, but {shown_literal} is a literal value. "
                         "This is a VBE compile error: Object required.",
-                        Span(span.start + value[0].start, span.start + value[0].end),
+                        Span(span.start + value[0].start, span.start + last_tok.end),
                     )
                     return
                 if len(value) == 1 and value[0].kind is TokenKind.IDENTIFIER:

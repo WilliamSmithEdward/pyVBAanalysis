@@ -85,6 +85,7 @@ from typing import Literal
 
 from ...completion.type_completion import ProjectTypeName
 from ...conditional import ConditionalActivityTracker
+from ...host.host_model import resolve_host_enum
 from ...js_compat import JS_WHITESPACE, js_trim
 from ...lexer.token_kinds import TokenKind, VbaToken
 from ...parser.nodes import (
@@ -109,7 +110,7 @@ from ...parser.nodes import (
     WithBlockNode,
     iter_body_nodes_in_context,
 )
-from ...runtime import resolve_runtime_function
+from ...runtime import resolve_runtime_function, resolve_vba_library_qualifier
 from ...symbols.name_resolution import BareIdentifierContext, BareIdentifierResolutionScope
 from ...symbols.symbol_model import (
     ModuleSymbolKind,
@@ -331,7 +332,15 @@ def _type_category(ctx: _Context, as_type: str | None) -> _Category | None:
         return "variant" if ctx.untyped_is_variant else None
     if type_ == "variant":
         return "variant"
-    if type_ in _NUMBER_TYPES or type_ in ctx.enums:
+    bare_type = type_[type_.rfind(".") + 1 :] if "." in type_ else type_
+    vba_qual = resolve_vba_library_qualifier(bare_type)
+    if (
+        type_ in _NUMBER_TYPES
+        or type_ in ctx.enums
+        or bare_type in ctx.enums
+        or (vba_qual is not None and vba_qual.constants is not None)
+        or resolve_host_enum(as_type if as_type is not None else type_) is not None
+    ):
         return "number"
     if type_ == "date":
         return "date"
@@ -464,7 +473,14 @@ def _check_for(
             )
     if not node.each:
         kind = _category(ctx, variable)
-        if kind in ("string", "boolean", "object", "udt", "class") and variable is not None:
+        if variable is not None and variable.is_array:
+            ctx.push(
+                "forCounterType",
+                f"A For counter must be a number, a Date or a Variant, and '{name}' is an array. "
+                "This is a VBE compile error: Type mismatch.",
+                node.control_variable_span,
+            )
+        elif kind in ("string", "boolean", "object", "udt", "class") and variable is not None:
             ctx.push(
                 "forCounterType",
                 f"A For counter must be a number, a Date or a Variant, and '{name}' is declared As "
@@ -567,19 +583,32 @@ def _check_with_target(ctx: _Context, proc_sym: VbaSymbol | None, span: Span) ->
     if len(toks) != 2:
         return
     target = toks[1]
+    target_word = token_text(target)
     literal = target.kind in (
         TokenKind.STRING_LITERAL,
         TokenKind.INTEGER_LITERAL,
         TokenKind.FLOAT_LITERAL,
         TokenKind.DATE_LITERAL,
-    )
+    ) or target_word in ("true", "false")
     target_name = None if literal else token_name(target)
-    kind = _category(ctx, _variable_named(ctx, proc_sym, target_name)) if target_name else None
-    if literal or kind in ("number", "string", "boolean", "date"):
+    variable = _variable_named(ctx, proc_sym, target_name) if target_name else None
+    kind = _category(ctx, variable) if variable is not None else None
+    if (
+        literal
+        or (variable is not None and variable.is_array)
+        or kind in ("number", "string", "boolean", "date")
+    ):
+        what = (
+            "a literal"
+            if literal
+            else "an array"
+            if (variable is not None and variable.is_array)
+            else "a scalar"
+        )
         ctx.push(
             "withScalarTarget",
             f"With needs an object, a user-defined type or a Variant, and '{target.raw_text}' is "
-            f"{'a literal' if literal else 'a scalar'}. This is a VBE compile error: With object "
+            f"{what}. This is a VBE compile error: With object "
             "must be user-defined type, Object, or Variant.",
             absolute_span(span, target),
         )

@@ -27,8 +27,18 @@ def test_a_default_or_enum_value_keeps_its_leading_number() -> None:
         "Optional ByVal i As Integer = 40000)\nEnd Sub\n"
     )
     assert [text for text, _ in _found(default, "parameter-default-type-mismatch")] == ["40000"]
-    enum = "Option Explicit\nPrivate Enum E\n    eH = 1 - 3000000000\n    eX = 3000000000#\nEnd Enum\n"
-    assert [text for text, _ in _found(enum, "const-overflow")] == ["eX"]
+    # 1000000000 - 3000000000 = -2000000000 fits in Long (dropping the leading
+    # 1000000000 would leave -3000000000, which overflows). Since XLIDE 12.0.0,
+    # Enum expressions are folded so genuine expression overflows (1 - 3000000000)
+    # are reported too.
+    enum = (
+        "Option Explicit\nPrivate Enum E\n"
+        "    eOk = 1000000000 - 3000000000\n"
+        "    eH = 1 - 3000000000\n"
+        "    eX = 3000000000#\n"
+        "End Enum\n"
+    )
+    assert [text for text, _ in _found(enum, "const-overflow")] == ["eH", "eX"]
 
 
 def test_a_module_const_keeps_its_own_module_value_inside_a_shadowing_procedure() -> None:

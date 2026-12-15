@@ -284,6 +284,18 @@ class _ConditionParser:
     def _word(self) -> str:
         return token_text(self._at(self._index))
 
+    def _to_bitwise_long(self, n: float) -> int | None:
+        if not math.isfinite(n):
+            return None
+        floor = math.floor(n)
+        frac = n - floor
+        rounded = (
+            (floor if floor % 2 == 0 else floor + 1)
+            if frac == 0.5
+            else (floor + 1 if frac > 0.5 else floor)
+        )
+        return rounded if -2147483648 <= rounded <= 2147483647 else None
+
     def or_expr(self) -> Generator[Any, Any, _Value]:
         if self._nesting >= MAX_EXPRESSION_DEPTH:
             return None
@@ -291,6 +303,11 @@ class _ConditionParser:
         while self._word() == "or":
             self._index += 1
             right = (cast("_Value", (yield self._and_expr())))
+            if _is_number(value) and _is_number(right):
+                a_bits = self._to_bitwise_long(value)
+                b_bits = self._to_bitwise_long(right)
+                value = float(a_bits | b_bits) if a_bits is not None and b_bits is not None else None
+                continue
             a = _truth(value)
             b = _truth(right)
             value = True if a is True or b is True else False if a is False and b is False else None
@@ -301,6 +318,11 @@ class _ConditionParser:
         while self._word() == "and":
             self._index += 1
             right = (cast("_Value", (yield self._not_expr())))
+            if _is_number(value) and _is_number(right):
+                a_bits = self._to_bitwise_long(value)
+                b_bits = self._to_bitwise_long(right)
+                value = float(a_bits & b_bits) if a_bits is not None and b_bits is not None else None
+                continue
             a = _truth(value)
             b = _truth(right)
             value = False if a is False or b is False else True if a is True and b is True else None
@@ -309,7 +331,11 @@ class _ConditionParser:
     def _not_expr(self) -> Generator[Any, Any, _Value]:
         if self._word() == "not":
             self._index += 1
-            value = _truth((cast("_Operand", (yield self._descend(self._not_expr)))))
+            inner = cast("_Operand", (yield self._descend(self._not_expr)))
+            if _is_number(inner):
+                n = self._to_bitwise_long(inner)
+                return float(~n) if n is not None else None
+            value = _truth(inner)
             return None if value is None else not value
         return (cast("_Value", (yield self._comparison())))
 

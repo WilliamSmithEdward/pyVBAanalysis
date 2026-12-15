@@ -30,6 +30,7 @@ from ...parser.nodes import (
     ProcedureNode,
     Span,
     StatementNode,
+    TypeNode,
     VariableGroupNode,
     WithBlockNode,
     is_leaf_statement,
@@ -79,16 +80,19 @@ def check_locked_arrays(
     activity: ConditionalActivityTracker | None,
     push: PushFn,
 ) -> None:
+    module_udts: set[str] = set()
     procedures: dict[str, ProcedureNode | None] = {}
     for member in active_module_members(mod, activity):
-        if isinstance(member, ProcedureNode):
+        if isinstance(member, TypeNode):
+            module_udts.add(member.name.lower())
+        elif isinstance(member, ProcedureNode):
             lower = member.name.lower()
             procedures[lower] = None if lower in procedures else member
     option_base = module_option_base(mod, activity)
     for member in active_module_members(mod, activity):
         if not isinstance(member, ProcedureNode):
             continue
-        _check_procedure(source, member, symbols, activity, push, procedures, option_base)
+        _check_procedure(source, member, symbols, activity, push, procedures, module_udts, option_base)
 
 
 def _check_procedure(
@@ -98,6 +102,7 @@ def _check_procedure(
     activity: ConditionalActivityTracker | None,
     push: PushFn,
     procedures: Mapping[str, ProcedureNode | None],
+    module_udts: AbstractSet[str],
     option_base: int,
 ) -> None:
     proc_sym = procedure_symbol_for(symbols, member)
@@ -107,6 +112,18 @@ def _check_procedure(
         if child.kind is VbaSymbolKind.LOCAL_VARIABLE and child.visibility is not SymbolVisibility.STATIC
     ]
     dynamic = {child.name.lower() for child in locals_ if child.is_array and child.array_bounds is None}
+    # `With a(i)` only locks a SafeArray when `a` is an array of a UDT;
+    # for Object/Collection/Variant arrays, `With` AddRefs the object and
+    # does not lock the array (measured in Excel 16.0).
+    udt_dynamic: set[str] = set()
+    for local_var in locals_:
+        if not local_var.is_array or local_var.array_bounds is not None:
+            continue
+        type_ = normalize_type(local_var.as_type)
+        if not type_ or type_ in ("variant", "object", "collection", "vba.collection"):
+            continue
+        if type_ in module_udts or "." not in type_:
+            udt_dynamic.add(local_var.name.lower())
     variants = {
         child.name.lower()
         for child in locals_
@@ -150,7 +167,7 @@ def _check_procedure(
                 if (
                     token_text(_at(header, 0)) == "with"
                     and lower
-                    and lower in dynamic
+                    and lower in udt_dynamic
                     and len(header) > 2
                     and header[2].raw_text == "("
                     and match_paren_from(header, 2) == len(header) - 1

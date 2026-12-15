@@ -714,6 +714,11 @@ class _CalleeReader:
                 or self._mention_in(self._tokens(block_footer_line_span(self._source, node.span)), lower) >= 0
             ):
                 return True
+            if isinstance(node, IfBlockNode) and any(
+                self._mention_in(self._tokens(branch.header_span), lower) >= 0
+                for branch in node.branches
+            ):
+                return True
         return False
 
     def _leaf_stops(self, node: LeafStatementNode, lower: str) -> bool:
