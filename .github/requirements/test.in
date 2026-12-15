@@ -10,7 +10,7 @@
 pytest==9.2.0
 ruff==0.17.6
 mypy==2.4.1
-pyopenvba==6.6.0
+pyopenvba==6.6.1
 defusedxml==0.7.1
 hatchling==1.33.0
 editables==0.6
