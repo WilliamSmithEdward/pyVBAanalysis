@@ -1,7 +1,7 @@
 {
   "sourceRepo": "WilliamSmithEdward/xlide_vscode",
-  "xlideVersion": "11.6.1-35-gbec7f6eb",
-  "xlideCommit": "bec7f6eb5fc4a446317f531df3797d5f628d9fb6",
+  "xlideVersion": "12.0.0",
+  "xlideCommit": "1352fd83b57498fe4efe76749849c5e63102f720",
   "files": {
     "vbe_oracle_cases.json": {
       "sha256": "156e284a96940bad132a18e65d46d45a642950ce5c71c851cd12e67ee6683acd",
