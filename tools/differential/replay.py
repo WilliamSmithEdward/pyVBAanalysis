@@ -134,6 +134,7 @@ def _implicit_members(recorded: list[Mapping[str, Any]] | None) -> list[FormCont
             type=member["type"],
             pages=tuple(member["pages"]) if member.get("pages") is not None else None,
             list_starts_empty=member.get("listStartsEmpty"),
+            event_class=member.get("eventClass"),
         )
         for member in recorded
     ]

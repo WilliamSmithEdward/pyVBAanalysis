@@ -18,6 +18,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Generator, Mapping
+from collections.abc import Set as AbstractSet
 from typing import Any, Protocol, cast
 
 from ..js_compat import js_number, js_number_to_string, js_trim
@@ -32,7 +33,7 @@ _MAX_SAFE_INTEGER = 2**53 - 1
 
 _DECIMAL_RE = re.compile(r"^\d+$")
 _HEX_RE = re.compile(r"^&[hH]([0-9A-Fa-f]+)$")
-_OCTAL_RE = re.compile(r"^&[oO]([0-7]+)$")
+_OCTAL_RE = re.compile(r"^&[oO]?([0-7]+)$")
 
 
 class IntegerConstantLookup(Protocol):
@@ -486,6 +487,7 @@ class _GeneratorLookup:
 def resolve_raw_integer_constants(
     raw_constants: Mapping[str, str | None],
     base: Mapping[str, float | None] | None = None,
+    boolean_keys: AbstractSet[str] | None = None,
 ) -> dict[str, float | None]:
     """Resolves raw constant expressions to integer values, memoized, cycle-safe.
 
@@ -514,6 +516,8 @@ def resolve_raw_integer_constants(
         resolving.add(key)
         parser = _IntegerConstantExpressionParser(raw, _GeneratorLookup(resolve))
         value = cast("float | None", (yield parser._parse()))
+        if value is not None and boolean_keys is not None and key in boolean_keys:
+            value = 0 if value == 0 else -1
         resolving.discard(key)
         resolved[key] = value
         return value

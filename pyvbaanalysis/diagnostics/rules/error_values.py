@@ -32,6 +32,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 from ...conditional import ConditionalActivityTracker
+from ...constants.integer_constant_expression import parse_vba_integer_literal
 from ...flow.procedure_labels import statement_label_declaration
 from ...js_compat import JS_WHITESPACE, js_number, js_number_to_string
 from ...lexer.token_helpers import match_paren_from, split_top_level_token_groups
@@ -373,21 +374,47 @@ def _check_procedure(
                     name = token_text(toks[call_name])
                     qualified = _raw_at(toks, call_name - 1) == "."
                     if not qualified and name in _VALUE_FUNCTIONS:
-                        # `CByte(CVErr(0..255))` fits in a Byte and does not overflow.
-                        tok2 = _at(toks, i + 2)
-                        tok2_val = (
-                            js_number(tok2.raw_text)
-                            if tok2 is not None and tok2.kind is TokenKind.INTEGER_LITERAL
-                            else None
-                        )
-                        cverr_fits_byte = (
-                            name == "cbyte"
-                            and token_text(_at(toks, i)) == "cverr"
-                            and _raw_at(toks, i + 1) == "("
-                            and _raw_at(toks, i + 3) == ")"
-                            and tok2_val is not None
-                            and 0 <= tok2_val <= 255
-                        )
+                        # `CByte(CVErr(0..255))` (direct or via a Variant local holding one)
+                        # fits in a Byte and does not overflow.
+                        def cverr_number_from(
+                            seq: Sequence[VbaToken] | None, start_idx: int
+                        ) -> int | None:
+                            if (
+                                seq is None
+                                or token_text(_at(seq, start_idx)) != "cverr"
+                                or _raw_at(seq, start_idx + 1) != "("
+                                or _raw_at(seq, start_idx + 3) != ")"
+                            ):
+                                return None
+                            num_tok = _at(seq, start_idx + 2)
+                            if num_tok is None or num_tok.kind is not TokenKind.INTEGER_LITERAL:
+                                return None
+                            return parse_vba_integer_literal(num_tok.raw_text)
+
+                        cverr_fits_byte = False
+                        if name == "cbyte":
+                            direct_num = cverr_number_from(toks, i)
+                            held_seq: list[VbaToken] | None = None
+                            if (
+                                direct_num is None
+                                and token_name(_at(toks, i)) is not None
+                                and variant_local(token_text(_at(toks, i)))
+                            ):
+                                raw_held = (
+                                    _held_value(held, token_text(_at(toks, i)))
+                                    if held is not None
+                                    else None
+                                )
+                                if raw_held is not None:
+                                    held_seq = [
+                                        t for t in raw_held if t.kind is not TokenKind.COMMENT
+                                    ]
+                            num = (
+                                direct_num
+                                if direct_num is not None
+                                else cverr_number_from(held_seq, 0)
+                            )
+                            cverr_fits_byte = num is not None and 0 <= num <= 255
                         if not cverr_fits_byte:
                             use = f"an argument of {toks[call_name].raw_text}"
                             error = "6" if name == "cbyte" else "13"
@@ -481,20 +508,55 @@ def _check_procedure(
                     error_cells = {}
                     header_span = block_header_line_span(source, node.span)
                     # A Case of a number or text compares the subject with a value.
-                    literal_case = isinstance(node, SelectBlockNode) and any(
-                        is_leaf_statement(item) and _literal_case_item(statement_tokens(source, item.span))
-                        for item in body
+                    # Only judge when the first Case clause is a literal; an earlier
+                    # `Case CVErr(...)` can match the error value before any literal Case runs.
+                    first_case: BodyNode | None = None
+                    if isinstance(node, SelectBlockNode):
+                        for item in body:
+                            if is_leaf_statement(item) and (
+                                activity is None or not activity.is_inactive(item.span)
+                            ):
+                                if token_text(_at(statement_tokens(source, item.span), 0)) == "case":
+                                    first_case = item
+                                    break
+                    literal_case = first_case is not None and _literal_case_item(
+                        statement_tokens(source, first_case.span)
                     )
                     check(header_span, statement_tokens(source, header_span), held_at(node), True, literal_case)
                     if isinstance(node, IfBlockNode):
+                        guarded: set[str] = set()
+
+                        def collect_is_error_guards(
+                            hdr_toks: Sequence[VbaToken], target: set[str] = guarded
+                        ) -> None:
+                            for k in range(len(hdr_toks) - 3):
+                                if (
+                                    token_text(hdr_toks[k]) == "iserror"
+                                    and hdr_toks[k + 1].raw_text == "("
+                                    and hdr_toks[k + 3].raw_text == ")"
+                                ):
+                                    gname = token_name(hdr_toks[k + 2])
+                                    if gname:
+                                        target.add(gname.lower())
+
+                        collect_is_error_guards(statement_tokens(source, header_span))
                         for branch in node.branches:
                             if branch.branch_kind is IfBranchKind.ELSE_IF:
+                                base = held_at(node)
+                                filtered: ReachingAssignments | None = base
+                                if base is not None and guarded:
+                                    copy_map = dict(base)
+                                    for gname in guarded:
+                                        copy_map.pop(gname, None)
+                                    filtered = copy_map
+                                branch_toks = statement_tokens(source, branch.header_span)
                                 check(
                                     branch.header_span,
-                                    statement_tokens(source, branch.header_span),
-                                    held_at(node),
+                                    branch_toks,
+                                    filtered,
                                     True,
                                 )
+                                collect_is_error_guards(branch_toks)
                     stack.append((iter(body), node if isinstance(node, DoBlockNode) else None))
                     entered = True
                     break
@@ -521,7 +583,16 @@ def _check_procedure(
             footer = block_footer_line_span(source, do_node.span)
             foot_toks = statement_tokens(source, footer)
             if token_text(_at(foot_toks, 0)) == "loop" and token_text(_at(foot_toks, 1)) in ("while", "until"):
-                check(footer, foot_toks, held_at(do_node), True)
+                base = held_at(do_node)
+                filtered_foot: ReachingAssignments | None = base
+                if base:
+                    body_text = source[do_node.span.start : footer.start].lower()
+                    copy_foot = dict(base)
+                    for bname in base:
+                        if re.search(rf"\b{re.escape(bname)}\s*=", body_text):
+                            copy_foot.pop(bname, None)
+                    filtered_foot = copy_foot
+                check(footer, foot_toks, filtered_foot, True)
         if stack:
             error_cells = {}
 

@@ -20,7 +20,10 @@ from .call_extraction import unwrap_outer_parens
 
 # The binary operators whose result is Null when an operand is. `&` is here to be refused.
 _NULL_PROPAGATING: frozenset[str] = frozenset(
-    {"+", "-", "*", "/", "\\", "^", "mod", "=", "<>", "<", ">", "<=", ">=", "and", "or", "xor", "eqv", "imp", "&"}
+    {
+        "+", "-", "*", "/", "\\", "^", "mod", "=", "<>", "<", ">", "<=", ">=",
+        "and", "or", "xor", "eqv", "imp", "&", "like",
+    }
 )
 
 _LITERAL_SUFFIXES = "%&^!#@"
@@ -64,7 +67,7 @@ class _NullFrame:
 def _operator_yields_null(toks: Sequence[VbaToken], holds_null: Callable[[VbaToken], bool]) -> bool:
     if len(toks) == 1:
         return holds_null(toks[0])
-    if len(toks) == 2 and token_text(toks[0]) in ("not", "-"):
+    if len(toks) == 2 and token_text(toks[0]) in ("not", "-", "+"):
         return holds_null(toks[1])
     # Shared token windows and explicit continuations keep deep wrappers safe.
     parens: dict[int, int] = {}
@@ -91,7 +94,7 @@ def _operator_yields_null(toks: Sequence[VbaToken], holds_null: Callable[[VbaTok
                     result = False
                     break
                 head = token_text(toks[start])
-                if head in ("-", "not"):
+                if head in ("-", "+", "not"):
                     start += 1
                     continue
                 if head == "abs" and toks[start + 1].raw_text == "(" and parens.get(start + 1) == end - 1:

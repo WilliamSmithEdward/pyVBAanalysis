@@ -23,20 +23,25 @@ from typing import AbstractSet
 
 from ...conditional import ConditionalActivityTracker
 from ...host.excel_library_names import EXCEL_LIBRARY_NAMES
+from ...host.host_model import HostObjectModel
+from ...identity_cache import IdentityLru
 from ...lexer.token_kinds import VbaToken
-from ...parser.nodes import LeafStatementNode, ModuleNode, ProcedureNode, Span
+from ...parser.nodes import EnumNode, LeafStatementNode, ModuleNode, ProcedureNode, Span, VariableGroupNode
 from ...runtime.vba_library_names import VBA_ERR_READ_ONLY, VBA_LIBRARY_CONTAINERS, VBA_LIBRARY_NAMES
 from ...symbols.symbol_model import ModuleSymbols, VbaSymbol
 from ..context import PushFn
 from ..walker import (
     active_module_members,
     first_executable_token_index,
-    for_each_statement,
+    for_each_statement_with_headers,
+    is_inactive_node,
     statement_and_branch_spans,
     statement_tokens,
     token_name,
     token_text,
 )
+
+_HOST_LIBRARY_NAMES_CACHE = IdentityLru()
 
 
 def check_vba_library_members(
@@ -47,6 +52,7 @@ def check_vba_library_members(
     activity: ConditionalActivityTracker | None,
     push: PushFn,
     host_name: str | None = None,
+    host_model: HostObjectModel | None = None,
 ) -> None:
     def shadows(lower: str) -> bool:
         return any(
@@ -59,100 +65,160 @@ def check_vba_library_members(
 
     if host_name is None or host_name == "Excel":
         if not shadows("excel"):
-            _check_excel_library_names(source, mod, activity, push)
+            _check_host_library_names(source, mod, "Excel", EXCEL_LIBRARY_NAMES, activity, push)
+    elif host_model is not None and host_name in ("Word", "PowerPoint", "Access"):
+        if not shadows(host_name.lower()):
+            _check_host_library_names(source, mod, host_name, _host_library_names_for(host_model), activity, push)
     if shadows("vba"):
         return
+
+    def scan_vba_span(span: Span) -> None:
+        toks = statement_tokens(source, span)
+
+        def at(k: int) -> Span:
+            return Span(span.start + toks[k].start, span.start + toks[k].end)
+
+        for i in range(len(toks) - 2):
+            if (
+                token_text(toks[i]) != "vba"
+                or (i >= 1 and toks[i - 1].raw_text in (".", "!"))
+                or toks[i + 1].raw_text != "."
+            ):
+                continue
+            first = _name_at(toks, i + 2)
+            if first is None:
+                continue
+            if first.lower not in VBA_LIBRARY_NAMES:
+                push("memberNotFound", _missing(first, "the VBA library", VBA_LIBRARY_NAMES), at(i + 2))
+                continue
+            if _raw_text_at(toks, first.next) != ".":
+                continue
+            second = _name_at(toks, first.next + 1)
+            if second is None:
+                continue
+            container = VBA_LIBRARY_CONTAINERS.get(first.lower)
+            if container is not None and second.lower not in container:
+                push(
+                    "memberNotFound",
+                    _missing(second, f"VBA.{first.shown}", container),
+                    at(first.next + 1),
+                )
+                continue
+            # `VBA.Err.LastDllError = 5`, the assignment's target.
+            head = first_executable_token_index(toks)
+            starts_target = i == head or (
+                i == head + 1 and token_text(_token_at(toks, head)) in ("let", "set")
+            )
+            if (
+                first.lower == "err"
+                and starts_target
+                and second.lower in VBA_ERR_READ_ONLY
+                and _raw_text_at(toks, second.next) == "="
+            ):
+                push(
+                    "readonlyMemberAssignment",
+                    f"Cannot assign to read-only property 'VBA.Err.{second.shown}'. This is a VBE "
+                    "compile error: Can't assign to read-only property.",
+                    at(first.next + 1),
+                )
+
     for member in active_module_members(mod, activity):
+        if isinstance(member, VariableGroupNode) and member.is_const:
+            scan_vba_span(member.span)
+            continue
+        if isinstance(member, EnumNode):
+            for item in member.members:
+                if not is_inactive_node(activity, item):
+                    scan_vba_span(item.span)
+            continue
         if not isinstance(member, ProcedureNode):
             continue
 
         def visit(stmt: LeafStatementNode) -> None:
             for span in statement_and_branch_spans(stmt):
-                toks = statement_tokens(source, span)
+                scan_vba_span(span)
 
-                def at(k: int, toks: Sequence[VbaToken] = toks, span: Span = span) -> Span:
-                    return Span(span.start + toks[k].start, span.start + toks[k].end)
-
-                for i in range(len(toks) - 2):
-                    if (
-                        token_text(toks[i]) != "vba"
-                        or (i >= 1 and toks[i - 1].raw_text in (".", "!"))
-                        or toks[i + 1].raw_text != "."
-                    ):
-                        continue
-                    first = _name_at(toks, i + 2)
-                    if first is None:
-                        continue
-                    if first.lower not in VBA_LIBRARY_NAMES:
-                        push("memberNotFound", _missing(first, "the VBA library", VBA_LIBRARY_NAMES), at(i + 2))
-                        continue
-                    if _raw_text_at(toks, first.next) != ".":
-                        continue
-                    second = _name_at(toks, first.next + 1)
-                    if second is None:
-                        continue
-                    container = VBA_LIBRARY_CONTAINERS.get(first.lower)
-                    if container is not None and second.lower not in container:
-                        push(
-                            "memberNotFound",
-                            _missing(second, f"VBA.{first.shown}", container),
-                            at(first.next + 1),
-                        )
-                        continue
-                    # `VBA.Err.LastDllError = 5`, the assignment's target.
-                    head = first_executable_token_index(toks)
-                    starts_target = i == head or (
-                        i == head + 1 and token_text(_token_at(toks, head)) in ("let", "set")
-                    )
-                    if (
-                        first.lower == "err"
-                        and starts_target
-                        and second.lower in VBA_ERR_READ_ONLY
-                        and _raw_text_at(toks, second.next) == "="
-                    ):
-                        push(
-                            "readonlyMemberAssignment",
-                            f"Cannot assign to read-only property 'VBA.Err.{second.shown}'. This is a VBE "
-                            "compile error: Can't assign to read-only property.",
-                            at(first.next + 1),
-                        )
-
-        for_each_statement(member.body, visit, activity)
+        for_each_statement_with_headers(source, member.body, visit, activity)
 
 
-def _check_excel_library_names(
-    source: str, mod: ModuleNode, activity: ConditionalActivityTracker | None, push: PushFn
+def _host_library_names_for(model: HostObjectModel) -> frozenset[str]:
+    cached = _HOST_LIBRARY_NAMES_CACHE.get(model)
+    if cached is not None:
+        return cached  # type: ignore[no-any-return]
+    names: set[str] = set()
+    prefix = f"{model.get('hostName') or ''}.".lower()
+    types_map = model.get("types") or {}
+    for key in types_map:
+        lower = key.lower()
+        names.add(lower[len(prefix) :] if lower.startswith(prefix) else lower)
+    for key in model.get("aliases") or {}:
+        names.add(key.lower())
+    for key in model.get("globals") or {}:
+        names.add(key.lower())
+    for key in model.get("enums") or {}:
+        names.add(key.lower())
+    for key in model.get("constants") or {}:
+        names.add(key.lower())
+    global_type = model.get("globalType")
+    if global_type:
+        global_def = types_map.get(global_type)
+        if global_def is not None:
+            for member in global_def.get("members") or ():
+                names.add(member["name"].lower())
+    result = frozenset(names)
+    return _HOST_LIBRARY_NAMES_CACHE.put(result, model)  # type: ignore[no-any-return]
+
+
+def _check_host_library_names(
+    source: str,
+    mod: ModuleNode,
+    host_label: str,
+    library_names: AbstractSet[str],
+    activity: ConditionalActivityTracker | None,
+    push: PushFn,
 ) -> None:
-    """`Excel.Nope`, `Excel.Version`: a name after `Excel.` that is no type, enum
-    constant or Global member of the library (XLIDE issue #305, measured in Excel
-    16.0). A name after As or New is a type, which the VBE refuses otherwise, and
-    a member of what `Excel.X` gives is not judged here."""
+    """`Excel.Nope`, `Word.Nope`, `PowerPoint.Nope`, `Access.Nope`: a name after
+    `<Host>.` that is no type, enum, constant or Global member of the host
+    library (XLIDE issue #305, measured across all 4 Office 16.0 hosts)."""
+    qualifier_lower = host_label.lower()
+
+    def scan_host_span(span: Span) -> None:
+        toks = statement_tokens(source, span)
+        for i in range(len(toks) - 2):
+            before = _token_at(toks, i - 1)
+            if (
+                token_text(toks[i]) != qualifier_lower
+                or (before is not None and before.raw_text in (".", "!"))
+                or toks[i + 1].raw_text != "."
+                or token_text(before) in ("as", "new")
+            ):
+                continue
+            name = token_name(toks[i + 2])
+            if name and name.lower() not in library_names:
+                push(
+                    "memberNotFound",
+                    f"'{name}' is not a member of the {host_label} library. This is a VBE compile error: Method or "
+                    "data member not found.",
+                    Span(span.start + toks[i + 2].start, span.start + toks[i + 2].end),
+                )
+
     for member in active_module_members(mod, activity):
+        if isinstance(member, VariableGroupNode) and member.is_const:
+            scan_host_span(member.span)
+            continue
+        if isinstance(member, EnumNode):
+            for item in member.members:
+                if not is_inactive_node(activity, item):
+                    scan_host_span(item.span)
+            continue
         if not isinstance(member, ProcedureNode):
             continue
 
         def visit(stmt: LeafStatementNode) -> None:
             for span in statement_and_branch_spans(stmt):
-                toks = statement_tokens(source, span)
-                for i in range(len(toks) - 2):
-                    before = _token_at(toks, i - 1)
-                    if (
-                        token_text(toks[i]) != "excel"
-                        or (before is not None and before.raw_text in (".", "!"))
-                        or toks[i + 1].raw_text != "."
-                        or token_text(before) in ("as", "new")
-                    ):
-                        continue
-                    name = token_name(toks[i + 2])
-                    if name and name.lower() not in EXCEL_LIBRARY_NAMES:
-                        push(
-                            "memberNotFound",
-                            f"'{name}' is not a member of the Excel library. This is a VBE compile error: Method or "
-                            "data member not found.",
-                            Span(span.start + toks[i + 2].start, span.start + toks[i + 2].end),
-                        )
+                scan_host_span(span)
 
-        for_each_statement(member.body, visit, activity)
+        for_each_statement_with_headers(source, member.body, visit, activity)
 
 
 @dataclass(frozen=True, slots=True)

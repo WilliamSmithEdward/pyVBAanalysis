@@ -207,7 +207,7 @@ def check_procedure_header(source: str, mod: ModuleNode, activity: ConditionalAc
         if nxt is None:
             continue
         r = nxt.raw_text
-        if r == "(" or (allow_as and r.lower() == "as"):
+        if r == "(" or r == ":" or (allow_as and r.lower() == "as"):
             continue
         push(
             "invalidProcedureHeader",
@@ -601,11 +601,23 @@ def _property_setter_return_type_span(source: str, proc: ProcedureNode) -> Span:
     return Span(header.start + as_tok.start, header.start + end_tok.end)
 
 
-def check_property_setter_value_parameters(source: str, mod: ModuleNode, activity: ConditionalActivityTracker | None, push: PushFn) -> None:
+def check_property_setter_value_parameters(
+    source: str,
+    mod: ModuleNode,
+    activity: ConditionalActivityTracker | None,
+    push: PushFn,
+    opts: AnalyzeModuleOptions | None = None,
+) -> None:
     """Property Let/Set setters receive the assigned value through the final
     parameter. A setter with no parameters has no value slot, setters have no return
     type, and Property Set value parameters must be object references. A Property
     Let's value parameter may be of any type (XLIDE issue #107)."""
+    local_non_object_types: dict[str, Literal["Enum", "Type"]] = {}
+    for member in active_module_members(mod, activity):
+        if isinstance(member, EnumNode):
+            local_non_object_types[member.name.lower()] = "Enum"
+        elif isinstance(member, TypeNode):
+            local_non_object_types[member.name.lower()] = "Type"
     for member in active_module_members(mod, activity):
         if not isinstance(member, ProcedureNode) or member.proc_kind not in (
             ProcKind.PROPERTY_LET,
@@ -632,9 +644,36 @@ def check_property_setter_value_parameters(source: str, mod: ModuleNode, activit
                         f"'{value_param.name}' must be an object reference, not an array.",
                         declared_name_span(source, value_param.span, value_param.name),
                     )
+                elif value_param.type_suffix:
+                    push(
+                        "propertySetScalarValue",
+                        f"Property Set '{member.name}' final value parameter "
+                        f"'{value_param.name}' must be an object reference, not a typed scalar "
+                        f"('{value_param.type_suffix}').",
+                        declared_name_span(source, value_param.span, value_param.name),
+                    )
                 else:
                     normalized = normalize_type(value_param.as_type)
-                    if normalized and is_known_scalar_type(normalized):
+                    local_kind = (
+                        local_non_object_types.get(js_trim(value_param.as_type).lower())
+                        if value_param.as_type
+                        else None
+                    )
+                    resolved = (
+                        resolve_type_name(
+                            value_param.as_type,
+                            project_types=opts.project_types if opts is not None else None,
+                            model=opts.host_model if opts is not None else None,
+                        )
+                        if value_param.as_type and local_kind is None
+                        else None
+                    )
+                    non_object_type = (
+                        bool(normalized and is_known_scalar_type(normalized))
+                        or local_kind is not None
+                        or (resolved is not None and resolved.kind in ("enum", "userType"))
+                    )
+                    if non_object_type:
                         push(
                             "propertySetScalarValue",
                             f"Property Set '{member.name}' final value parameter "
@@ -1795,6 +1834,9 @@ def check_type_declaration_character_as_clause(mod: ModuleNode, activity: Condit
         elif isinstance(member, TypeNode):
             for field_node in member.fields:
                 report(field_node, "Type field")
+        elif isinstance(member, DeclareNode):
+            for param in member.params:
+                report(param, "Parameter")
         elif isinstance(member, ProcedureNode):
             if member.proc_kind is ProcKind.FUNCTION:
                 report(member, "Function")
@@ -2189,7 +2231,13 @@ def check_udt_parameter_constraints(mod: ModuleNode, activity: ConditionalActivi
 # -- checkParameterOrder ---------------------------------------------------
 
 
-def check_parameter_order(source: str, mod: ModuleNode, activity: ConditionalActivityTracker | None, push: PushFn) -> None:
+def check_parameter_order(
+    source: str,
+    mod: ModuleNode,
+    activity: ConditionalActivityTracker | None,
+    push: PushFn,
+    symbols: ModuleSymbols | None = None,
+) -> None:
     for member in active_module_members(mod, activity):
         if not isinstance(member, (ProcedureNode, DeclareNode)):
             continue
@@ -2217,11 +2265,29 @@ def check_parameter_order(source: str, mod: ModuleNode, activity: ConditionalAct
                     optional_seen = True
                 continue
             if p.param_array:
+                implied_def_type = (
+                    def_type_of(symbols, p.name)
+                    if not p.as_type and not p.type_suffix and symbols is not None
+                    else None
+                )
                 if p.as_type and normalize_type(p.as_type) != "variant":
                     push(
                         "paramArrayNonVariant",
                         f"ParamArray '{p.name}' elements must be Variant, but this parameter "
                         f"is declared As {p.as_type}.",
+                        declared_name_span(source, p.span, p.name),
+                    )
+                elif p.type_suffix:
+                    push(
+                        "paramArrayNonVariant",
+                        f"ParamArray '{p.name}' elements must be Variant, not typed with '{p.type_suffix}'.",
+                        declared_name_span(source, p.span, p.name),
+                    )
+                elif implied_def_type and normalize_type(implied_def_type) != "variant":
+                    push(
+                        "paramArrayNonVariant",
+                        f"ParamArray '{p.name}' elements must be Variant, but DefType types it as "
+                        f"{implied_def_type}.",
                         declared_name_span(source, p.span, p.name),
                     )
                 if has_optional:
@@ -2498,7 +2564,7 @@ _OPERATOR_KEYWORD_WORDS: frozenset[str] = frozenset(w.lower() for w in OPERATOR_
 _CONSTANT_FOLDED_INTRINSICS: frozenset[str] = frozenset(
     {
         "len", "lenb", "abs", "int", "fix", "sgn",
-        "cint", "clng", "clnglng", "cbyte", "cbool", "cdbl", "csng", "ccur", "cvar", "cdate",
+        "cint", "clng", "clnglng", "clngptr", "cbyte", "cbool", "cdbl", "csng", "ccur", "cstr", "cvar", "cdate",
     }
 )
 
@@ -2612,13 +2678,18 @@ def check_non_constant_const_values(source: str, mod: ModuleNode, activity: Cond
         if isinstance(member, VariableGroupNode):
             for decl in member.declarations:
                 declared.add(decl.name.lower())
+        elif isinstance(member, EnumNode):
+            declared.add(member.name.lower())
+            for item in member.members:
+                if not is_inactive_node(activity, item):
+                    declared.add(item.name.lower())
         else:
             # `'name' in member && typeof member.name === 'string'`.
             member_name = getattr(member, "name", None)
             if isinstance(member_name, str):
                 declared.add(member_name.lower())
 
-    def inspect_group(group: VariableGroupNode) -> None:
+    def inspect_group(group: VariableGroupNode, scope_declared: AbstractSet[str]) -> None:
         if not group.is_const:
             return
         for decl in group.declarations:
@@ -2640,7 +2711,7 @@ def check_non_constant_const_values(source: str, mod: ModuleNode, activity: Cond
                 continue
             non_constant = _non_constant_default_element(tokens, decl.span.start, "const")
             if non_constant is None:
-                non_constant = _argumentless_function(tokens, decl.span.start, declared)
+                non_constant = _argumentless_function(tokens, decl.span.start, scope_declared)
             if non_constant is None:
                 continue
             label, hit_span = non_constant
@@ -2652,9 +2723,21 @@ def check_non_constant_const_values(source: str, mod: ModuleNode, activity: Cond
 
     for member in active_module_members(mod, activity):
         if isinstance(member, VariableGroupNode):
-            inspect_group(member)
+            inspect_group(member, declared)
         elif isinstance(member, ProcedureNode):
-            for_each_variable_group(member.body, inspect_group, activity)
+            proc_declared = set(declared)
+            for param in member.params:
+                proc_declared.add(param.name.lower())
+
+            def _collect_local(g: VariableGroupNode, target: set[str] = proc_declared) -> None:
+                for d in g.declarations:
+                    target.add(d.name.lower())
+
+            def _inspect_local(g: VariableGroupNode, target: set[str] = proc_declared) -> None:
+                inspect_group(g, target)
+
+            for_each_variable_group(member.body, _collect_local, activity)
+            for_each_variable_group(member.body, _inspect_local, activity)
 
 
 # VBA's functions measured as refused in a Const without parentheses (XLIDE issue #255).

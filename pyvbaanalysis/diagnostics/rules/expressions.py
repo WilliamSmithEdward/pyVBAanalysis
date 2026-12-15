@@ -859,6 +859,14 @@ def check_string_arithmetic_operands(
                         report(*right_string)
                     continue
                 if tok.raw_text != "+":
+                    # `&` and arithmetic operators bind tighter than comparisons
+                    # (`"a" & n = "a1"` parses as `("a" & n) = "a1"`), so do not
+                    # treat an adjacent token as the entire operand when attached
+                    # to a tighter-binding operator.
+                    left_attached = _raw_at(toks, i - 2) == "&"
+                    right_attached = _raw_at(toks, i + 2) == "&"
+                    if left_attached or right_attached:
+                        continue
                     # A comparison: typed operands only (XLIDE issue #268).
                     if (
                         left_string is not None

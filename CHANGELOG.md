@@ -5,9 +5,9 @@ All notable changes to pyVBAanalysis are recorded here. The format follows
 follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): a minor version
 per milestone.
 
-## 3.1.0 - 2026-12-14
+## 3.1.0 - 2026-12-15
 
-Sync the analyzer and evidence data to XLIDE 11.6.1+35 (commit bec7f6e). The
+Sync the analyzer and evidence data to XLIDE 12.0.0 (commit 1352fd8). The
 catalogue grows from 227 rules and 230 codes to 229 rules and 232 codes; the
 oracle corpus stays at 20,931 cases.
 
@@ -20,10 +20,13 @@ oracle corpus stays at 20,931 cases.
   doc-comment attachment.
 * Add VBE7 runtime parameter types and enum type linting (`is_known_enum_type`
   and runtime table signatures).
-* Catch bare expression calls missing required arguments, and port eight
-  rounds of oracle-verified correctness fixes across parser, symbols,
-  project index, dataflow, control flow, arrays, declarations, expressions,
-  runtime values, Access SQL, and object/collection/file state rules.
+* Catch bare expression calls missing required arguments, check MSForms
+  library constants when MSForms is unreferenced, extend host library member
+  checks across Excel, Word, PowerPoint, and Access, and port thirteen rounds
+  of oracle-verified correctness fixes across parser, symbols, project index,
+  dataflow, control flow, arrays, declarations, expressions, runtime values,
+  Access SQL, and object/collection/file state rules (including deduplicating
+  module Types/Enums in `For Each` loop checks, xlide_vscode#1842).
 
 ## 3.0.5 - 2026-12-07
 

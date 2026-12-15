@@ -105,25 +105,33 @@ def check_for_each_loop_types(
     and the known-scalar cases are flagged As-is.
     """
     local_types: list[VbaProjectTypeName] = []
+    local_type_names: set[str] = set()
     for sym in symbols.root.children or ():
-        if sym.kind is VbaSymbolKind.TYPE:
-            local_types.append(
-                VbaProjectTypeName(
-                    name=sym.name,
-                    kind=VbaProjectTypeKind.USER_TYPE,
-                    module_name=symbols.module_name,
+        if sym.kind is VbaSymbolKind.TYPE or sym.kind is VbaSymbolKind.ENUM:
+            lower = sym.name.lower()
+            if lower not in local_type_names:
+                local_type_names.add(lower)
+                local_types.append(
+                    VbaProjectTypeName(
+                        name=sym.name,
+                        kind=(
+                            VbaProjectTypeKind.USER_TYPE
+                            if sym.kind is VbaSymbolKind.TYPE
+                            else VbaProjectTypeKind.ENUM
+                        ),
+                        module_name=symbols.module_name,
+                    )
                 )
-            )
-        elif sym.kind is VbaSymbolKind.ENUM:
-            local_types.append(
-                VbaProjectTypeName(
-                    name=sym.name,
-                    kind=VbaProjectTypeKind.ENUM,
-                    module_name=symbols.module_name,
-                )
-            )
+    # Replace any same-named entries already supplied by ProjectIndex so a
+    # module's own Public Type/Enum is not duplicated into an ambiguous pair
+    # (issue #1842) and module-local Types/Enums shadow project types.
     effective_project_types: Sequence[VbaProjectTypeName] | None = (
-        [*(project_types or ()), *local_types] if local_types else project_types
+        [
+            *(t for t in (project_types or ()) if t.name.lower() not in local_type_names),
+            *local_types,
+        ]
+        if local_types
+        else project_types
     )
     for member in active_module_members(mod, activity):
         if not isinstance(member, ProcedureNode):
@@ -367,6 +375,16 @@ def _exit_phrase_span(base: Span, first_start: int, target_end: int) -> Span:
     return Span(base.start + first_start, base.start + target_end)
 
 
+_OPERAND_START_WORDS: frozenset[str] = frozenset(
+    {
+        "if", "elseif", "then", "else",
+        "and", "or", "xor", "eqv", "imp", "not", "is", "like", "mod",
+        "set", "let", "with", "print",
+        "to", "step", "case", "in", "while", "until", "call",
+    }
+)
+
+
 def _check_context_statement(
     source: str, stmt: LeafStatementNode, ctx: _StatementContext, push: PushFn
 ) -> None:
@@ -407,6 +425,24 @@ def _check_context_statement(
                 "A statement that starts with '.' must be inside a With block.",
                 absolute_span(span, first),
             )
+        elif ctx.with_depth == 0:
+            for k in range(1, len(toks) - 1):
+                if toks[k].raw_text != "." or token_name(toks[k + 1]) is None:
+                    continue
+                prev_tok = toks[k - 1]
+                prev_word = token_text(prev_tok)
+                prev_starts_operand = (
+                    prev_tok.kind is TokenKind.OPERATOR
+                    or prev_tok.raw_text in ("(", ",", ";", ":=")
+                    or prev_word in _OPERAND_START_WORDS
+                )
+                if prev_starts_operand:
+                    push(
+                        "memberAccessOutsideWith",
+                        "Invalid or unqualified reference: '.' member access must be inside a With block.",
+                        absolute_span(span, toks[k]),
+                    )
+                    break
 
         leading_member = toks[1] if len(toks) > 1 else None
         if first.raw_text == "." and ctx.with_depth > 0 and (leading_member is None or token_name(leading_member) is None):

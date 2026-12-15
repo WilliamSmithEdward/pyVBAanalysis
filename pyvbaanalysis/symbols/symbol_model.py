@@ -226,6 +226,8 @@ class ImplicitMember:
     pages: tuple[str, ...] | None = None
     # A ListBox or ComboBox with no RowSource: its list starts empty.
     list_starts_empty: bool | None = None
+    # The event-source class for a control when it differs from `type`.
+    event_class: str | None = None
 
 
 @dataclass(slots=True)

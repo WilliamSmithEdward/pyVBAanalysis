@@ -46,14 +46,15 @@ def collect_module_literal_integer_constants(
     """
     raw_constants: dict[str, str | None] = {}
     seen: set[str] = set()
+    boolean_keys: set[str] = set()
     for member in active_module_members(mod, activity):
         if isinstance(member, VariableGroupNode) and member.is_const:
-            _add_raw_integer_constants(member, raw_constants, seen)
+            _add_raw_integer_constants(member, raw_constants, seen, boolean_keys)
         elif isinstance(member, EnumNode):
-            _add_raw_enum_integer_constants(member, raw_constants, seen)
+            _add_raw_enum_integer_constants(member, raw_constants, seen, activity)
     base_map: Mapping[str, float | None] = {} if base is None else base
     resolved: dict[str, float | None] = dict(base_map)
-    for name, value in resolve_raw_integer_constants(raw_constants, base_map).items():
+    for name, value in resolve_raw_integer_constants(raw_constants, base_map, boolean_keys).items():
         resolved[name] = value
     return resolved
 
@@ -66,13 +67,14 @@ def collect_body_literal_integer_constants(
     """Fold a procedure body's local Const integer constants into ``constants``."""
     raw_constants: dict[str, str | None] = {}
     seen: set[str] = set()
+    boolean_keys: set[str] = set()
 
     def collect(group: VariableGroupNode) -> None:
         if group.is_const:
-            _add_raw_integer_constants(group, raw_constants, seen)
+            _add_raw_integer_constants(group, raw_constants, seen, boolean_keys)
 
     for_each_variable_group(body, collect, activity)
-    for name, value in resolve_raw_integer_constants(raw_constants, constants).items():
+    for name, value in resolve_raw_integer_constants(raw_constants, constants, boolean_keys).items():
         constants[name] = value
 
 
@@ -100,6 +102,7 @@ def _add_raw_integer_constants(
     group: VariableGroupNode,
     raw_constants: dict[str, str | None],
     seen: set[str],
+    boolean_keys: set[str],
 ) -> None:
     for decl in group.declarations:
         name = _normalize_declared_constant_name(decl.name)
@@ -108,8 +111,11 @@ def _add_raw_integer_constants(
         key = name.lower()
         if key in seen:
             raw_constants[key] = None
+            boolean_keys.discard(key)
             continue
         seen.add(key)
+        if decl.as_type is not None and decl.as_type.strip().lower() == "boolean":
+            boolean_keys.add(key)
         raw_constants[key] = decl.default_raw
 
 
@@ -117,9 +123,12 @@ def _add_raw_enum_integer_constants(
     en: EnumNode,
     raw_constants: dict[str, str | None],
     seen: set[str],
+    activity: ConditionalActivityTracker | None,
 ) -> None:
     previous_name: str | None = None
     for member in en.members:
+        if activity is not None and activity.is_inactive(member.span):
+            continue
         name = _normalize_declared_constant_name(member.name)
         if name is None:
             continue

@@ -696,6 +696,11 @@ def _runtime_statement_value_hits(
                 )
                 return constants.get(name.lower()) if name else None
 
+            # `^` is left-associative in VBA (`10 ^ 0 ^ -1` means `(10 ^ 0) ^ -1`),
+            # so when preceded by `^`, `toks[i - 1]` is the right operand of the
+            # earlier `^`, not the base of this one.
+            if _raw_text_at(toks, i - 2) == "^":
+                continue
             before = None if _raw_text_at(toks, i - 2) == "." else named(toks[i - 1], None)
             operand_before = _numeric_operand_before(toks, i)
             base = operand_before if operand_before is not None else before
@@ -726,13 +731,12 @@ def _runtime_statement_value_hits(
         pattern_tok = toks[i + 1]
         if token_text(tok) == "like" and pattern_tok.kind is TokenKind.STRING_LITERAL:
             pattern = string_literal_value(pattern_tok.raw_text)
-            problem = _invalid_like_pattern(
-                _utf16_units(pattern), _OPTION_COMPARE_TEXT_RE.search(source) is not None
-            )
+            compare_text = _OPTION_COMPARE_TEXT_RE.search(source) is not None
+            problem = _invalid_like_pattern(_utf16_units(pattern), compare_text)
             # The matcher meets a bad list only with a character left to compare,
             # so the string matched decides it (issue #193).
             subject = _like_subject(toks, i, known_strings)
-            if problem and subject is not None and _like_reaches_bad_list(subject, pattern):
+            if problem and subject is not None and _like_reaches_bad_list(subject, pattern, compare_text):
                 out.append(
                     _MessageHit(
                         f"The Like pattern {pattern_tok.raw_text} {problem}, and matching "
@@ -931,7 +935,7 @@ def _like_subject(toks: Sequence[VbaToken], like_index: int, known_strings: Mapp
     return known_strings.get(name.lower()) if name else None
 
 
-def _like_reaches_bad_list(subject_text: str, pattern_text: str) -> bool:
+def _like_reaches_bad_list(subject_text: str, pattern_text: str, compare_text: bool = False) -> bool:
     """Whether matching `subject` against `pattern` reaches a malformed character
     list with a character left to compare, which is when Like raises 93 (XLIDE
     issue #193, measured in Excel 16.0): "xy" Like "?[" raises, "x" Like "?[" is
@@ -951,7 +955,7 @@ def _like_reaches_bad_list(subject_text: str, pattern_text: str) -> bool:
         if ch == "[":
             close = _index_of(pattern, "]", i + 1)
             body = None if close < 0 else pattern[i + 1 : close]
-            if body is None or _invalid_like_pattern(["[", *body, "]"]):
+            if body is None or _invalid_like_pattern(["[", *body, "]"], compare_text):
                 return p < len(subject)
             negated = body[:1] == ["!"]
             char_list = body[1:] if negated else body
@@ -970,7 +974,7 @@ def _like_reaches_bad_list(subject_text: str, pattern_text: str) -> bool:
         elif ch == "*":
             # A `*` with a character left reaches a bad list anywhere after it:
             # "b" Like "*[" and "b" Like "*[a][" raise (issue #336).
-            return p < len(subject) and _invalid_like_pattern(pattern[i + 1 :]) is not None
+            return p < len(subject) and _invalid_like_pattern(pattern[i + 1 :], compare_text) is not None
         elif ch == "?":
 
             def any_matches(_c: str) -> bool | None:
@@ -1936,11 +1940,11 @@ def _specs_table(database_compare: tuple[int, ...]) -> dict[str, tuple[_RuntimeA
         "formatpercent": format_specs("FormatPercent"),
         # A rate of -1 divides by zero inside: error 5 (issue #476, measured in
         # Excel 16.0). Pmt and FV take it.
-        "npv": (_Spec("NPV", "Rate", 0, disallowed=(-1,)),),
-        "irr": (_Spec("IRR", "Guess", 1, disallowed=(-1,)),),
+        "npv": (_Spec("NPV", "Rate", 0, disallowed=(-1,), fractional=True),),
+        "irr": (_Spec("IRR", "Guess", 1, disallowed=(-1,), fractional=True),),
         "mirr": (
-            _Spec("MIRR", "FinanceRate", 1, disallowed=(-1,)),
-            _Spec("MIRR", "ReinvestRate", 2, disallowed=(-1,)),
+            _Spec("MIRR", "FinanceRate", 1, disallowed=(-1,), fractional=True),
+            _Spec("MIRR", "ReinvestRate", 2, disallowed=(-1,), fractional=True),
         ),
         # Environ takes a variable's number from 1 to 255, past which it raises 5
         # and past an Integer 6, or a name, of which "" raises 5 (issue #700,

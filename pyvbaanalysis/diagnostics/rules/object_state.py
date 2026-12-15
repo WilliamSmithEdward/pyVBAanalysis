@@ -317,12 +317,22 @@ def check_object_variable_not_set(
         if not isinstance(member, ProcedureNode):
             continue
         if nothing_functions or object_functions:
+            proc_sym = procedure_symbol_for(symbols, member)
+            proc_local_names = {
+                child.name.lower()
+                for child in ((proc_sym.children if proc_sym is not None else None) or [])
+            }
+            unshadowed_nothing_functions = (
+                {k: v for k, v in nothing_functions.items() if k not in proc_local_names}
+                if proc_local_names
+                else nothing_functions
+            )
 
             def visit_calls(stmt: LeafStatementNode) -> None:
                 for span in statement_and_branch_spans(stmt):
                     toks = statement_tokens(source, span)
                     for start, end, message in _nothing_result_member_access(
-                        source, toks, nothing_functions
+                        source, toks, unshadowed_nothing_functions
                     ):
                         push(
                             "objectVariableNotSet",
@@ -352,38 +362,100 @@ def check_object_variable_not_set(
         if unset:
             objects = dict(unset)
 
-            def visit_unset(stmt: LeafStatementNode) -> None:
-                for span in statement_and_branch_spans(stmt):
-                    toks = statement_tokens(source, span)
-                    i = 0
-                    while i + 2 < len(toks):
-                        variable = objects.get((token_name(toks[i]) or "").lower())
-                        before = _raw(_at(toks, i - 1))
-                        if (
-                            variable is None
-                            or before == "."
-                            or before == "!"
-                            or (toks[i + 1].raw_text != "." and toks[i + 1].raw_text != "!")
-                            or not token_name(toks[i + 2])
-                        ):
-                            i += 1
-                            continue
-                        scope = (
-                            "the project"
-                            if variable.visibility is SymbolVisibility.PUBLIC
-                            or variable.visibility is SymbolVisibility.GLOBAL
-                            else "this module"
-                        )
-                        push(
-                            "objectVariableNotSet",
-                            f"Object variable '{toks[i].raw_text}' is never set anywhere in {scope}, so it is "
-                            "Nothing here. This will raise Run-time error '91': Object variable or With block "
-                            "variable not set.",
-                            Span(span.start + toks[i].start, span.start + toks[i].end),
-                        )
-                        i += 1
+            def not_nothing_guard_var(hdr_toks: Sequence[VbaToken]) -> str | None:
+                k = 0
+                while k + 3 < len(hdr_toks):
+                    if (
+                        token_text(hdr_toks[k]) == "not"
+                        and token_text(hdr_toks[k + 2]) == "is"
+                        and token_text(hdr_toks[k + 3]) == "nothing"
+                    ):
+                        name = token_name(hdr_toks[k + 1])
+                        return name.lower() if name else None
+                    if (
+                        token_text(hdr_toks[k]) == "not"
+                        and hdr_toks[k + 1].raw_text == "("
+                        and k + 4 < len(hdr_toks)
+                        and token_text(hdr_toks[k + 3]) == "is"
+                        and token_text(hdr_toks[k + 4]) == "nothing"
+                    ):
+                        name = token_name(hdr_toks[k + 2])
+                        return name.lower() if name else None
+                    k += 1
+                return None
 
-            for_each_statement(member.body, visit_unset, activity)
+            def scan_untouched_span(span: Span, guarded: AbstractSet[str]) -> None:
+                toks = statement_tokens(source, span)
+                i = 0
+                while i + 2 < len(toks):
+                    lower = (token_name(toks[i]) or "").lower()
+                    if lower in guarded:
+                        i += 1
+                        continue
+                    variable = objects.get(lower)
+                    before = _raw(_at(toks, i - 1))
+                    if (
+                        variable is None
+                        or before == "."
+                        or before == "!"
+                        or (toks[i + 1].raw_text != "." and toks[i + 1].raw_text != "!")
+                        or not token_name(toks[i + 2])
+                    ):
+                        i += 1
+                        continue
+                    scope = (
+                        "the project"
+                        if variable.visibility is SymbolVisibility.PUBLIC
+                        or variable.visibility is SymbolVisibility.GLOBAL
+                        else "this module"
+                    )
+                    push(
+                        "objectVariableNotSet",
+                        f"Object variable '{toks[i].raw_text}' is never set anywhere in {scope}, so it is "
+                        "Nothing here. This will raise Run-time error '91': Object variable or With block "
+                        "variable not set.",
+                        Span(span.start + toks[i].start, span.start + toks[i].end),
+                    )
+                    i += 1
+
+            stack: list[tuple[Sequence[BodyNode], int, frozenset[str]]] = [(member.body, 0, frozenset())]
+            while stack:
+                body, idx, guarded = stack[-1]
+                if idx >= len(body):
+                    stack.pop()
+                    continue
+                stack[-1] = (body, idx + 1, guarded)
+                node = body[idx]
+                if is_inactive_node(activity, node):
+                    continue
+                if is_leaf_statement(node):
+                    if isinstance(node, StatementNode) and node.single_line_if_branches:
+                        hdr_toks = statement_tokens(source, node.span)
+                        then_idx = next(
+                            (k for k, t in enumerate(hdr_toks) if token_text(t) == "then"),
+                            -1,
+                        )
+                        guard_var = (
+                            not_nothing_guard_var(hdr_toks[:then_idx]) if then_idx > 0 else None
+                        )
+                        then_guarded = guarded | {guard_var} if guard_var else guarded
+                        scan_untouched_span(node.single_line_if_branches[0], then_guarded)
+                        if len(node.single_line_if_branches) > 1:
+                            scan_untouched_span(node.single_line_if_branches[1], guarded)
+                    else:
+                        scan_untouched_span(node.span, guarded)
+                    continue
+                if isinstance(node, IfBlockNode):
+                    for branch in reversed(node.branches):
+                        if activity is not None and activity.is_inactive(branch.header_span):
+                            continue
+                        guard_var = not_nothing_guard_var(statement_tokens(source, branch.header_span))
+                        branch_guarded = guarded | {guard_var} if guard_var else guarded
+                        stack.append((branch.body, 0, branch_guarded))
+                else:
+                    child_body = getattr(node, "body", None)
+                    if isinstance(child_body, list):
+                        stack.append((child_body, 0, guarded))
         for rule, message, span in _object_state_walk(
             source, mod, member, symbols, member_ctx, activity
         ).findings:
@@ -1423,7 +1495,10 @@ def _nothing_guard_names(condition: Sequence[VbaToken]) -> tuple[set[str], set[s
         name = token_name(condition[i])
         if not name:
             continue
-        if token_text(_at(condition, i - 1)) == "not":
+        before_idx = i - 1
+        while before_idx >= 0 and condition[before_idx].raw_text == "(":
+            before_idx -= 1
+        if token_text(_at(condition, before_idx)) == "not":
             then_arm.add(name.lower())
         else:
             else_arm.add(name.lower())

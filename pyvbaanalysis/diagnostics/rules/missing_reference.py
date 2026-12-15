@@ -69,7 +69,7 @@ def _libraries_in_model(model: HostObjectModel) -> set[str]:
     return _MODEL_LIBRARIES.put(out, model)  # type: ignore[no-any-return]
 
 
-def _qualified_names_in(source: str, symbols: ModuleSymbols | None = None, project_visible_symbols: Sequence[VbaSymbol] | None = None) -> list[tuple[str, str, Span, bool]]:
+def _qualified_names_in(source: str, symbols: ModuleSymbols | None = None, project_visible_symbols: Sequence[VbaSymbol] | None = None) -> list[tuple[str, str, Span, bool, bool]]:
     """Every `Library.Member` in the module where the compiler has to resolve
     `Library`: in an As clause, after New, or standing as a value.
 
@@ -103,7 +103,7 @@ def _qualified_names_in(source: str, symbols: ModuleSymbols | None = None, proje
         for t in tokens
         if t.kind is not TokenKind.COMMENT and t.kind is not TokenKind.NEWLINE
     ]
-    out: list[tuple[str, str, Span, bool]] = []
+    out: list[tuple[str, str, Span, bool, bool]] = []
     # Where each logical line ends; a ` _` continuation is trivia, not one.
     newlines = [t.start for t in tokens if t.kind is TokenKind.NEWLINE]
     next_newline = 0
@@ -127,8 +127,18 @@ def _qualified_names_in(source: str, symbols: ModuleSymbols | None = None, proje
         # qualifier: `b` there is a member of whatever `a` is.
         if i > 0 and toks[i - 1].raw_text in (".", "!"):
             continue
-        type_qualifier = i > 0 and toks[i - 1].raw_text.lower() in ("as", "new", "implements")
-        if not type_qualifier:
+        prev_word = toks[i - 1].raw_text.lower() if i > 0 else ""
+        is_type_of_is = False
+        if prev_word == "is" and i >= 3:
+            for k in range(i - 2, max(0, i - 16) - 1, -1):
+                w = toks[k].raw_text.lower()
+                if w == "typeof":
+                    is_type_of_is = True
+                    break
+                if w in ("then", "and", "or", "if", "elseif") or toks[k].raw_text == ":":
+                    break
+        type_qualifier = prev_word in ("as", "new", "implements")
+        if not type_qualifier and not is_type_of_is:
             while procedure_index < len(procedures) and procedures[procedure_index].full_span.end < toks[i].start:
                 procedure_index += 1
             procedure = procedures[procedure_index] if procedure_index < len(procedures) else None
@@ -137,7 +147,13 @@ def _qualified_names_in(source: str, symbols: ModuleSymbols | None = None, proje
                 continue
         member = token_name(toks[i + 2])
         out.append(
-            (library, member if member is not None else toks[i + 2].raw_text, Span(toks[i].start, toks[i + 2].end), type_qualifier)
+            (
+                library,
+                member if member is not None else toks[i + 2].raw_text,
+                Span(toks[i].start, toks[i + 2].end),
+                type_qualifier,
+                is_type_of_is,
+            )
         )
     return out
 
@@ -149,7 +165,7 @@ def libraries_named_in(source: str) -> set[str]:
     of its modules would stop compiling before the reference goes, which is what the
     VBE's own Tools > References dialog never says.
     """
-    return {library.lower() for library, _, _, _ in _qualified_names_in(source)}
+    return {library.lower() for library, _, _, _, _ in _qualified_names_in(source)}
 
 
 # The Scripting library's types a module names unqualified, which no default
@@ -339,10 +355,10 @@ def check_missing_library_reference(
         and not (activity is not None and activity.is_inactive(Span(tok.start, tokens[i + 1].end)))
         for i, tok in enumerate(tokens)
     )
-    for found_library, member, span, type_qualifier in _qualified_names_in(source, symbols, project_visible_symbols):
+    for found_library, member, span, type_qualifier, is_type_of in _qualified_names_in(source, symbols, project_visible_symbols):
         if activity is not None and activity.is_inactive(span):
             continue
-        if not type_qualifier and not explicit:
+        if not type_qualifier and not is_type_of and not explicit:
             continue
         lower = found_library.lower()
         referenced_types = _referenced_project_types(lower, project) if type_qualifier else None
@@ -366,7 +382,7 @@ def check_missing_library_reference(
                 qualifiers = _known_qualifiers(model, project_modules, project)
                 judged = True
             if (
-                type_qualifier
+                (type_qualifier or is_type_of)
                 and qualifiers is not None
                 and lower not in qualifiers
                 and lower not in seen

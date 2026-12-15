@@ -38,6 +38,7 @@ from ...lexer.token_helpers import match_paren_from, top_level_equals_index
 from ...lexer.token_kinds import TokenKind, VbaToken
 from ...parser.nodes import (
     BodyNode,
+    DoBlockNode,
     ForBlockNode,
     IfBlockNode,
     LeafStatementNode,
@@ -45,6 +46,7 @@ from ...parser.nodes import (
     ProcedureNode,
     Span,
     StatementNode,
+    WhileBlockNode,
     WithBlockNode,
     is_leaf_statement,
     iter_body_nodes,
@@ -207,6 +209,11 @@ def _check_procedure(
     # come back to an earlier line. Inside a block too: the first pass through a
     # loop, or the arm that runs, reaches it before anything else names it
     # (issue #237).
+    loop_spans: list[Span] = [
+        node.span
+        for node in iter_body_nodes(member.body, lambda node: is_inactive_node(activity, node))
+        if isinstance(node, (ForBlockNode, WhileBlockNode, DoBlockNode))
+    ]
     proc_sym = procedure_symbol_for(symbols, member)
     proc_children = (proc_sym.children if proc_sym is not None else None) or []
     mentions_cache: list[Mapping[str, int]] = []
@@ -238,17 +245,21 @@ def _check_procedure(
         if any(token_text(tok) in ("goto", "gosub", "resume") for tok, _ in procedure_tokens):
             return False
         # The first use after the declaration (a Dim names it too).
-        first_use = next(
-            (
-                start
-                for tok, start in procedure_tokens
-                if (token_name(tok) or "").lower() == lower
-                and token_name(tok) is not None
-                and not _is_in_declaration(source, start)
-            ),
-            None,
-        )
-        return first_use == offset
+        uses = [
+            start
+            for tok, start in procedure_tokens
+            if token_name(tok) is not None
+            and (token_name(tok) or "").lower() == lower
+            and not _is_in_declaration(source, start)
+        ]
+        if not uses or uses[0] != offset:
+            return False
+        # Inside a loop, a later iteration can reach this mention after a later
+        # statement in the same loop assigns the variable.
+        for loop in loop_spans:
+            if loop.start <= offset < loop.end and any(offset < u < loop.end for u in uses):
+                return False
+        return True
 
     source_names = source_name_scope_for(symbols, member, project_visible_symbols)
 
@@ -311,6 +322,40 @@ def _check_procedure(
     # `For Each v In c` over a Collection leaves v Empty when it ends (issue #612,
     # measured in Excel 16.0), until the next line that names v.
     after_each: list[_AfterEach] = []
+
+    def first_mention_end(node: BodyNode, pattern: re.Pattern[str]) -> int:
+        current: BodyNode = node
+        while True:
+            if isinstance(current, IfBlockNode):
+                descended = False
+                for branch in current.branches:
+                    if pattern.search(source[branch.header_span.start : branch.header_span.end]) is not None:
+                        return branch.header_span.end
+                    for inner in branch.body:
+                        if pattern.search(source[inner.span.start : inner.span.end]) is not None:
+                            current = inner
+                            descended = True
+                            break
+                    if descended:
+                        break
+                if descended:
+                    continue
+            else:
+                inner_body = getattr(current, "body", None)
+                if isinstance(inner_body, list):
+                    header = block_header_line_span(source, current.span)
+                    if pattern.search(source[header.start : header.end]) is not None:
+                        return header.end
+                    descended = False
+                    for inner in inner_body:
+                        if pattern.search(source[inner.span.start : inner.span.end]) is not None:
+                            current = inner
+                            descended = True
+                            break
+                    if descended:
+                        continue
+            return current.span.end
+
     each_bodies: list[Sequence[BodyNode]] = [member.body]
     while each_bodies:
         body_list = each_bodies.pop()
@@ -343,7 +388,11 @@ def _check_procedure(
                     None,
                 )
                 after_each.append(
-                    _AfterEach(lower, node.span.end, later.span.end if later is not None else member.span.end)
+                    _AfterEach(
+                        lower,
+                        node.span.end,
+                        first_mention_end(later, mention) if later is not None else member.span.end,
+                    )
                 )
             if isinstance(node, IfBlockNode):
                 for branch in node.branches:

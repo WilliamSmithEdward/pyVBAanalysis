@@ -1023,11 +1023,14 @@ def _impossible_file_number(toks: Sequence[VbaToken], index: int) -> _SignedLite
     """The literal file number at toks[index], a minus sign included, when no file
     can have it: 0, below 0, or past 512."""
     literal = _signed_integer_at(toks, index)
-    return (
-        literal
-        if literal is not None and (literal.value < 1 or literal.value > MAX_FILE_NUMBER)
-        else None
-    )
+    if literal is None or (1 <= literal.value <= MAX_FILE_NUMBER):
+        return None
+    after = _token_at(toks, _index_of(toks, literal.last) + 1)
+    after_raw = after.raw_text if after is not None else None
+    after_word = token_text(after)
+    if after is not None and (after_raw in ("+", "-", "*", "/", "\\", "^", "&") or after_word == "mod"):
+        return None
+    return literal
 
 
 def _record_below_one(toks: Sequence[VbaToken], index: int) -> _SignedLiteral | None:
@@ -1056,8 +1059,19 @@ def _close_number_indexes(toks: Sequence[VbaToken]) -> list[int]:
     if token_text(_token_at(toks, 0)) != "close":
         return []
     out: list[int] = []
+    depth = 0
     for i in range(1, len(toks)):
-        if toks[i].raw_text == "#":
+        raw = toks[i].raw_text
+        if raw == "(":
+            depth += 1
+            continue
+        if raw == ")":
+            if depth > 0:
+                depth -= 1
+            continue
+        if depth > 0:
+            continue
+        if raw == "#":
             out.append(i + 1)
         elif i == 1 or toks[i - 1].raw_text == ",":
             out.append(i)

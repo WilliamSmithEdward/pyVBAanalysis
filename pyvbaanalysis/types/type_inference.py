@@ -59,7 +59,7 @@ from ..host.host_model import (
 from ..host.type_extensibility import host_type_resolves_when_compiling
 from ..identity_cache import IdentityLru
 from ..js_compat import js_number, js_number_to_string, js_trim
-from ..lexer.token_helpers import match_paren_from
+from ..lexer.token_helpers import match_paren_from, token_word
 from ..lexer.token_kinds import TokenKind, VbaToken
 from ..parser.nodes import ProcedureNode, ProcKind, Span
 from ..runtime.vba_runtime import (
@@ -1262,6 +1262,38 @@ def find_nonnumeric_string_in_arithmetic_expression(
     parts = split_top_level_arithmetic_operands(current)
     if len(parts) < 2:
         return None
+    # In VBA, `String + String` concatenates strings rather than coercing each
+    # operand to a number (`"-" + "5"` -> `"-5"`, `"&H" + "10"` -> `"&H10"`).
+    # When every top-level operator is `+` and every operand is a string literal,
+    # skip flagging individual non-numeric pieces.
+    all_string_literals = all(
+        len(op := unwrap_outer_parens(part)) == 1 and op[0].kind is TokenKind.STRING_LITERAL
+        for part in parts
+    )
+    if all_string_literals:
+        depth = 0
+        all_plus = True
+        for i, tok in enumerate(current):
+            raw = tok.raw_text
+            if raw == "(":
+                depth += 1
+                continue
+            if raw == ")":
+                if depth > 0:
+                    depth -= 1
+                continue
+            if depth == 0 and (
+                raw in ("-", "*", "/", "\\", "^") or token_word(tok) == "mod"
+            ):
+                if raw != "-" or (
+                    i > 0
+                    and current[i - 1].kind is not TokenKind.OPERATOR
+                    and current[i - 1].raw_text != "("
+                ):
+                    all_plus = False
+                    break
+        if all_plus:
+            return None
     for part in parts:
         nested = find_nonnumeric_string_in_arithmetic_expression(part, slice_start)
         if nested is not None:

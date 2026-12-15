@@ -20,12 +20,15 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
 from ...conditional import ConditionalActivityTracker
+from ...host.host_model import resolve_host_enum
 from ...js_compat import JS_WHITESPACE, js_trim
 from ...lexer.token_kinds import VbaToken
 from ...parser.nodes import ModuleNode, StatementNode
+from ...runtime import resolve_vba_library_qualifier
 from ...symbols.symbol_model import (
     ModuleSymbolKind,
     ModuleSymbols,
@@ -167,13 +170,25 @@ def check_implements_members(
                     absolute_span(member.span, name_token),
                 )
             continue
+        project_enums = {
+            entry.name.lower()
+            for entry in (project_class_members or ())
+            if entry.kind == "enum"
+        }
         for required in contract.members:
-            # A Friend member is no part of the interface (issue #291, measured).
-            if required.kind == "event" or required.visibility == "Friend":
+            # A Friend member, Enum, Enum member, or Const is no part of the interface
+            # contract to implement (issue #291, measured in Excel 16.0).
+            if (
+                required.kind == "event"
+                or required.visibility == "Friend"
+                or required.symbol_kind == "enum"
+                or required.symbol_kind == "enumMember"
+                or required.symbol_kind == "constant"
+            ):
                 continue
             implementations = procedures.get(f"{contract.name}_{required.name}".lower(), [])
             variable = (
-                _variable_implementation_problem(required, implementations)
+                _variable_implementation_problem(required, implementations, project_enums)
                 if required.kind == "property" and required.procedure_params is None and len(implementations) > 0
                 else None
             )
@@ -203,9 +218,31 @@ def check_implements_members(
                 )
                 continue
             # A readable and writable property (a Public variable of the interface,
-            # or a Get with a Let or Set) needs both accessors; Excel refuses the
-            # project with the Get alone (XLIDE issue #144, measured).
-            if required.kind == "property" and required.writable and required.returns:
+            # or a Get with a Let or Set) needs every accessor the interface
+            # declares (XLIDE issue #144, measured in Excel 16.0).
+            if required.kind == "property" and required.procedure_params is not None:
+                missing_accessors: list[str] = []
+                if required.procedure_params.get("propertyGet") is not None and not any(
+                    impl.kind is VbaSymbolKind.PROPERTY_GET for impl in implementations
+                ):
+                    missing_accessors.append("Get")
+                if required.procedure_params.get("propertyLet") is not None and not any(
+                    impl.kind is VbaSymbolKind.PROPERTY_LET for impl in implementations
+                ):
+                    missing_accessors.append("Let")
+                if required.procedure_params.get("propertySet") is not None and not any(
+                    impl.kind is VbaSymbolKind.PROPERTY_SET for impl in implementations
+                ):
+                    missing_accessors.append("Set")
+                for missing_kind in missing_accessors:
+                    push(
+                        "implementsMemberMissing",
+                        f"Object module needs to implement '{required.name}' for interface "
+                        f"'{contract.name}': add a Property {missing_kind} "
+                        f"'{contract.name}_{required.name}'.",
+                        absolute_span(member.span, name_token),
+                    )
+            elif required.kind == "property" and required.writable and required.returns:
                 has_get = any(
                     impl.kind is VbaSymbolKind.PROPERTY_GET for impl in implementations
                 )
@@ -342,16 +379,24 @@ class _VariableProblem:
 
 
 def _variable_implementation_problem(
-    required: VbaProjectClassMember, implementations: Sequence[VbaSymbol]
+    required: VbaProjectClassMember,
+    implementations: Sequence[VbaSymbol],
+    project_enums: AbstractSet[str],
 ) -> _VariableProblem | None:
     """A Public variable of the interface, implemented by Property procedures
     (issue #291, measured in Excel 16.0). A value type needs a Get and a Let whose
     value is ByVal and of the variable's type; an object type a Get and a Set whose
     value is ByVal; a Variant a Get, a Let and a Set, neither value ByVal."""
-    type_ = _normalized_or_variant(
-        required.write_type if required.write_type is not None else required.returns
+    raw_type = required.write_type if required.write_type is not None else required.returns
+    type_ = _normalized_or_variant(raw_type)
+    bare_type = type_[type_.rfind(".") + 1 :] if "." in type_ else type_
+    vba_qual = resolve_vba_library_qualifier(bare_type)
+    is_enum = (
+        bare_type in project_enums
+        or (vba_qual is not None and vba_qual.constants is not None)
+        or (raw_type is not None and resolve_host_enum(raw_type) is not None)
     )
-    is_object = type_ == "object" or (type_ != "variant" and not is_known_scalar_type(type_))
+    is_object = type_ == "object" or (type_ != "variant" and not is_known_scalar_type(type_) and not is_enum)
 
     def by_kind(kind: VbaSymbolKind) -> VbaSymbol | None:
         return next((impl for impl in implementations if impl.kind is kind), None)
@@ -501,14 +546,42 @@ def _signature_mismatch(required: VbaProjectClassMember, implementation: VbaSymb
             f"the interface member takes {count} parameter{'' if count == 1 else 's'}, "
             f"this procedure {len(compared)}"
         )
+    def bare_type(t: str) -> str:
+        dot = t.rfind(".")
+        return t[dot + 1 :] if dot >= 0 else t
+
     for i, param in enumerate(compared):
         actual_type = _normalized_or_variant(param.as_type)
-        if actual_type != expected.params[i].type_ or bool(param.is_array) != expected.params[i].is_array:
+        if bare_type(actual_type) != bare_type(expected.params[i].type_) or bool(param.is_array) != expected.params[i].is_array:
             declared = param.as_type if param.as_type is not None else "Variant"
             return f"parameter {i + 1} is {declared} here and {expected.params[i].type_} on the interface"
+    if (
+        implementation.kind is VbaSymbolKind.PROPERTY_LET
+        or implementation.kind is VbaSymbolKind.PROPERTY_SET
+    ) and len(params) > 0:
+        expected_setter_params = (
+            required.procedure_params.get(implementation.kind.value)
+            if required.procedure_params is not None
+            else None
+        )
+        expected_value_param = expected_setter_params[-1] if expected_setter_params else None
+        actual_value_param = params[-1]
+        if expected_value_param is not None:
+            expected_val_type = _normalized_or_variant(expected_value_param.type_)
+            actual_val_type = _normalized_or_variant(actual_value_param.as_type)
+            if bare_type(actual_val_type) != bare_type(expected_val_type) or bool(
+                actual_value_param.is_array
+            ) != bool(expected_value_param.is_array):
+                actual_declared = (
+                    actual_value_param.as_type if actual_value_param.as_type is not None else "Variant"
+                )
+                expected_declared = (
+                    expected_value_param.type_ if expected_value_param.type_ is not None else "Variant"
+                )
+                return f"value parameter is {actual_declared} here and {expected_declared} on the interface"
     if implementation.kind is VbaSymbolKind.FUNCTION or implementation.kind is VbaSymbolKind.PROPERTY_GET:
         actual_return = _normalized_or_variant(implementation.as_type)
-        if required.returns is not None and actual_return != expected.returns:
+        if required.returns is not None and bare_type(actual_return) != bare_type(expected.returns):
             declared = implementation.as_type if implementation.as_type is not None else "Variant"
             return f"it returns {declared} where the interface member returns {required.returns}"
     return None

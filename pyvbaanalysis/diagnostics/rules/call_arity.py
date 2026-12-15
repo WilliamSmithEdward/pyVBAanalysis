@@ -411,10 +411,13 @@ def _host_property_signature(resolved: MemberCompletionEntry | None) -> str | No
         or resolved.let_accessor is not None
     ):
         return None
+    explicit = HOST_PROPERTY_ARGUMENTS.get(f"{resolved.owner}.{resolved.name}".lower())
+    if explicit:
+        return explicit
     value_type = normalize_type(resolved.declared_type if resolved.declared_type is not None else resolved.returns)
     if not value_type or value_type not in _SCALAR_TYPES:
         return None
-    return HOST_PROPERTY_ARGUMENTS.get(f"{resolved.owner}.{resolved.name}".lower()) or f"{resolved.name}()"
+    return f"{resolved.name}()"
 
 
 def _takes_own_form(source: str, member_call: BoundMemberCall) -> bool:

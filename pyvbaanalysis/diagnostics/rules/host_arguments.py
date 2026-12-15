@@ -1361,7 +1361,10 @@ def _check_span(
         relative = host == "Excel" and callee.receiver == "Excel.Range" and lower in _RANGE_RELATIVE_MEMBERS
         if collection and len(callee.args) == 1 and lower not in _RANGE_COORDINATE_MEMBERS and not relative:
             index = value_of(callee.args[0])
-            if index is not None and index < 1:
+            # Word.Styles (WdBuiltinStyle) and Word.Borders (WdBorderType) accept
+            # negative enum indices (-1, -2, ...); only 0 is out of range.
+            allows_negative_index = collection in ("Word.Styles", "Word.Borders")
+            if index is not None and (index == 0 if allows_negative_index else index < 1):
                 error = _collection_index_error(host, collection, model)
                 push(
                     "hostArgumentOutOfRange",

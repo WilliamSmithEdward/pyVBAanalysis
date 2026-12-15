@@ -306,7 +306,8 @@ def _field_use_misuse(
             f"'{shown}' is a {declared}, no object variable for Set. This is a VBE compile error: Object required.",
             at,
         )
-    assign_at = next((i for i, tok in enumerate(toks) if tok.raw_text == "="), -1)
+    non_assign_head = head in ("if", "elseif", "do", "while", "select", "case")
+    assign_at = -1 if non_assign_head else next((i for i, tok in enumerate(toks) if tok.raw_text == "="), -1)
     operator_before = before is not None and word(before) in _VALUE_OPERATORS and start - 1 != assign_at
     operator_after = after is not None and word(after) in _VALUE_OPERATORS and not target and end + 1 != assign_at
     if operator_before or operator_after:
@@ -395,7 +396,22 @@ def _field_use_misuse(
         )
         and whole_argument
     ):
-        position = sum(1 for tok in toks[1:start] if tok.raw_text == ",")
+        by_val_copy = (
+            before is not None
+            and before.raw_text == "("
+            and after is not None
+            and after.raw_text == ")"
+        )
+        position = 0
+        p_depth = 0
+        for k in range(1, start):
+            raw = toks[k].raw_text
+            if raw == "(":
+                p_depth += 1
+            elif raw == ")":
+                p_depth = max(0, p_depth - 1)
+            elif p_depth == 0 and raw == ",":
+                position += 1
         parameters = [child for child in (procedure.children or []) if child.kind is VbaSymbolKind.PARAMETER]
         param = parameters[position] if position < len(parameters) else None
         param_type = normalize_type(param.as_type if param is not None else None)
@@ -409,7 +425,8 @@ def _field_use_misuse(
                     at,
                 )
             if (
-                not param.by_val
+                not by_val_copy
+                and not param.by_val
                 and param_type
                 and param_type != "variant"
                 and (

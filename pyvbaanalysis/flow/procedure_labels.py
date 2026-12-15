@@ -11,7 +11,7 @@ and are not ported.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 from ..conditional import ConditionalActivityTracker
@@ -25,7 +25,15 @@ from ..lexer.token_helpers import (
     tokens_without_leading_line_number,
 )
 from ..lexer.token_kinds import TokenKind, VbaToken
-from ..parser.nodes import LeafStatementNode, ProcedureNode, Span
+from ..parser.nodes import (
+    BodyNode,
+    IfBlockNode,
+    LeafStatementNode,
+    ProcedureNode,
+    Span,
+    VariableGroupNode,
+    is_leaf_statement,
+)
 from ..parser.parse_module import parse_module
 from ..parser.statement_walk import for_each_statement
 
@@ -65,16 +73,67 @@ def collect_procedure_labels(
     return labels
 
 
+def _physical_line_span_at_offset(source: str, offset: int) -> Span:
+    safe = max(0, min(offset, len(source)))
+    before = source.rfind("\n", 0, max(0, safe - 1) + 1)
+    start = 0 if before < 0 else before + 1
+    after = source.find("\n", safe)
+    end = len(source) if after < 0 else after
+    if end > start and source[end - 1] == "\r":
+        end -= 1
+    return Span(start, end)
+
+
 def collect_procedure_label_declarations(
     source: str, procedure: ProcedureNode, activity: ConditionalActivityTracker | None = None
 ) -> list[VbaProcedureLabel]:
     """Every active label declaration in the procedure, in source order."""
     labels: list[VbaProcedureLabel] = []
+    seen_starts: set[int] = set()
 
-    def visit(stmt: LeafStatementNode) -> None:
-        labels.extend(statement_label_declarations(source, stmt.span))
+    def collect_span(span: Span | None) -> None:
+        if span is None or span.end <= span.start or span.start in seen_starts:
+            return
+        seen_starts.add(span.start)
+        labels.extend(statement_label_declarations(source, span))
 
-    for_each_statement(procedure.body, visit, activity)
+    # Explicit stack of pending items (node iterator or deferred closing-line
+    # Span) so deeply nested blocks never recurse in Python.
+    stack: list[Iterator[BodyNode] | Span] = [iter(procedure.body)]
+    while stack:
+        top = stack[-1]
+        if isinstance(top, Span):
+            stack.pop()
+            collect_span(top)
+            continue
+        node = next(top, None)
+        if node is None:
+            stack.pop()
+            continue
+        if activity is not None and activity.is_inactive(node.span):
+            continue
+        if is_leaf_statement(node) or isinstance(node, VariableGroupNode):
+            collect_span(node.span)
+            continue
+        if isinstance(node, IfBlockNode):
+            if node.closed:
+                stack.append(
+                    _physical_line_span_at_offset(source, max(node.span.start, node.span.end - 1))
+                )
+            for branch in reversed(node.branches):
+                if activity is not None and activity.is_inactive(branch.header_span):
+                    continue
+                stack.append(iter(branch.body))
+                stack.append(branch.header_span)
+            continue
+        child_body = getattr(node, "body", None)
+        if isinstance(child_body, list):
+            if getattr(node, "closed", False):
+                stack.append(
+                    _physical_line_span_at_offset(source, max(node.span.start, node.span.end - 1))
+                )
+            stack.append(iter(child_body))
+            collect_span(_physical_line_span_at_offset(source, node.span.start))
     return labels
 
 
