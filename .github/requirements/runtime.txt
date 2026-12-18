@@ -4,7 +4,7 @@ defusedxml==0.7.1 \
     --hash=sha256:1bb3032db185915b62d7c6209c5a8792be6a32ab2fedacc84e01b52c51aa3e69 \
     --hash=sha256:a352e7e428770286cc899e2542b6cdaedb2b4953ff269a210103ec58f6198a61
     # via -r runtime.in
-pyopenvba==6.6.2 \
-    --hash=sha256:61e9b16414b404bff6232ef1757bd72957fdd1ca41c08a7ce174ec49058cbd44 \
-    --hash=sha256:8c398c832ed4578cc20bf6f5b7caffd9247706bde550558ce845e3200d102b9a
+pyopenvba==6.6.3 \
+    --hash=sha256:191a63384ccdc09ba9969dec479f5f669069d9bc1c0d03b9f7a1d3bc12b570d2 \
+    --hash=sha256:4747c87ef7112413bf77a5ad17d8b5f4dbee10114c6e9e982fbf9e77e0835603
     # via -r runtime.in
