@@ -9,7 +9,7 @@
 # Dependabot proposes each new release.
 pytest==9.2.0
 ruff==0.17.7
-mypy==2.4.1
+mypy==2.5.0
 pyopenvba==6.6.3
 defusedxml==0.7.1
 hatchling==1.33.0
