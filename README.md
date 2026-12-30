@@ -43,7 +43,7 @@ output does not bury you in false alarms.
 pip install pyvbaanalysis
 ```
 
-Python 3.10 or later. Nothing else to set up.
+Python 3.11 or later. Nothing else to set up.
 
 ## Use it from Python
 
